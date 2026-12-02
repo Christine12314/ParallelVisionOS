@@ -1,0 +1,42 @@
+name: Linux Worker
+
+on:
+  push:
+    branches: [feat/b-week1]
+    paths:
+      - 'CMakeLists.txt'
+      - 'src/worker/**'
+      - 'include/parallelvision/**'
+      - 'tests/**'
+      - 'scripts/disk_backup.py'
+      - '.github/workflows/worker.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  worker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OpenCV
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libopencv-dev
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel 2
+      - name: Run tests and capture a recovery example
+        shell: bash
+        run: |
+          ctest --test-dir build --output-on-failure
+          mkdir evidence
+          demo=build/src/worker/pv_worker_demo
+          "$demo" --sample blur evidence/serial.png --serial
+          "$demo" --sample blur evidence/recovered.png --faults 2 --seed 42 --delay-ms 100 | tee evidence/worker-events.log
+          cmp evidence/serial.png evidence/recovered.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: worker-recovery-example
+          path: evidence/
