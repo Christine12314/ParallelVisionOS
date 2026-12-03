@@ -37,3 +37,7 @@ build-ab/src/server/pv_server "$PWD/build-ab/src/worker/pv_worker_process" build
 WSL Ubuntu 24.04 的 Release 构建通过，CTest **9/9**。新增 HTTP 端到端测试使用真实磁盘镜像和 Worker，覆盖两个账号提交、跨账号访问隔离、管理员终止与自动补位、重派 attempt 历史、图块预览、最终 PNG 与串行参考字节一致、满盘拒绝或停止派发，以及正常重启后重新下载。修改的前端脚本通过 JavaScript 语法检查。
 
 [接口交接说明](a-integration.md)
+
+## 浏览器验收
+
+通过 Microsoft Edge 验证了真实上传、处理期间禁用下载、已提交图块的画布像素、最终 PNG 下载、双账号隔离，以及管理员终止忙碌 Worker 后的恢复事件与进程补位。验收发现同一标签页换账号时旧详情仍显示，已修复退出时清理页面和忽略旧会话响应，复测通过。

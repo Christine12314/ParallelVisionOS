@@ -85,6 +85,8 @@
         $("logout-btn").addEventListener("click", () => {
             stopPolling();
             PVApi.clearSession();
+            UserUI.reset();
+            AdminUI.reset();
 
             $("login-view").hidden = false;
             $("app-view").hidden = true;

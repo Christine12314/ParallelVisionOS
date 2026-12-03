@@ -27,8 +27,10 @@
         if (refreshInProgress) return;
 
         refreshInProgress = true;
+        const token = PVApi.session.token;
         try {
             const data = await PVApi.request("/api/jobs");
+            if (token !== PVApi.session.token) return;
             const jobs = data.jobs || [];
             const tbody = $("user-jobs");
 
@@ -52,14 +54,19 @@
                 await loadDetail(selectedJobId);
             }
         } catch (error) {
-            message("upload-message", `作业查询失败：${error.message}`);
+            if (token === PVApi.session.token)
+                message("upload-message", `作业查询失败：${error.message}`);
         } finally {
             refreshInProgress = false;
         }
     }
 
     async function loadDetail(jobId) {
-        selectedJobId = jobId;
+        if (selectedJobId !== jobId) {
+            selectedJobId = jobId;
+            $("download-btn").disabled = true;
+        }
+        const token = PVApi.session.token;
         if (detailInProgress) return;
 
         detailInProgress = true;
@@ -67,7 +74,7 @@
             const job = await PVApi.request(
                 `/api/jobs/${encodeURIComponent(jobId)}`
             );
-            if (jobId !== selectedJobId) return;
+            if (jobId !== selectedJobId || token !== PVApi.session.token) return;
 
             const total = job.tile_count || 0;
             const done = job.committed_tiles || 0;
@@ -81,7 +88,6 @@
                 `${done}/${total} (${percent.toFixed(1)}%)`;
 
             const tiles = job.tiles || [];
-            const token = PVApi.session.token;
             const key = token + ":" + jobId;
             if (key !== previewKey) {
                 for (const bitmap of previews.values()) bitmap.close();
@@ -111,7 +117,8 @@
             $("download-btn").disabled = job.result_ready !== true;
             message("download-message", job.error ? `作业未完成：${job.error}` : "");
         } catch (error) {
-            message("download-message", `详情获取失败：${error.message}`);
+            if (token === PVApi.session.token && jobId === selectedJobId)
+                message("download-message", `详情获取失败：${error.message}`);
         } finally {
             detailInProgress = false;
         }
@@ -122,6 +129,7 @@
             Date.now() - lastHistoryRefresh < 2000) return;
 
         historyRefreshInProgress = true;
+        const token = PVApi.session.token;
         lastHistoryRefresh = Date.now();
         try {
             const histories = await Promise.all(
@@ -141,7 +149,7 @@
                 })
             );
 
-            if (jobId !== selectedJobId) return;
+            if (jobId !== selectedJobId || token !== PVApi.session.token) return;
             $("user-history").innerHTML = histories.map(item => `
                 <div class="history-item">
                     <strong>图块 ${escapeHTML(item.tileId)}</strong>
@@ -324,5 +332,23 @@
         });
     }
 
-    window.UserUI = { bind, refresh, drawTiles };
+    function reset() {
+        selectedJobId = null;
+        lastHistoryRefresh = 0;
+        previewKey = null;
+        for (const bitmap of previews.values()) bitmap.close();
+        previews.clear();
+        $("upload-form").reset();
+        $("user-jobs").replaceChildren();
+        $("user-history").replaceChildren();
+        message("upload-message", "");
+        message("download-message", "");
+        message("job-summary", "请选择一个作业。");
+        message("progress-label", "0%");
+        $("job-progress").style.width = "0%";
+        $("download-btn").disabled = true;
+        drawTiles([]);
+    }
+
+    window.UserUI = { bind, refresh, drawTiles, reset };
 })();

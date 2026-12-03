@@ -14,7 +14,7 @@
         })[ch]);
     }
 
-    async function loadHistory(jobs) {
+    async function loadHistory(jobs, token) {
         const events = [];
 
         for (const job of jobs) {
@@ -35,6 +35,7 @@
             }
         }
 
+        if (token !== PVApi.session.token) return;
         events.sort((a, b) =>
             (a.dispatched_ms || 0) - (b.dispatched_ms || 0)
         );
@@ -125,17 +126,20 @@
     }
 
     async function refresh() {
+        const token = PVApi.session.token;
         try {
             const state = await PVApi.request("/api/admin/state");
+            if (token !== PVApi.session.token) return;
             render(state);
 
             const now = Date.now();
 
             if (now - lastHistoryRefresh >= 2000) {
                 lastHistoryRefresh = now;
-                await loadHistory(state.jobs || []);
+                await loadHistory(state.jobs || [], token);
             }
         } catch (error) {
+            if (token !== PVApi.session.token) return;
             $("admin-message").textContent =
                 `管理员状态获取失败：${error.message}`;
         }
@@ -168,5 +172,12 @@
         });
     }
 
-    window.AdminUI = { bind, refresh };
+    function reset() {
+        lastHistoryRefresh = 0;
+        render({});
+        $("admin-history").replaceChildren();
+        $("admin-message").textContent = "";
+    }
+
+    window.AdminUI = { bind, refresh, reset };
 })();
