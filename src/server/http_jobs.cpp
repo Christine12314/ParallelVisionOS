@@ -1,0 +1,229 @@
+#include "http_jobs.hpp"
+
+#include <charconv>
+#include <opencv2/core.hpp>
+#include <stdexcept>
+
+namespace pv {
+namespace {
+
+using nlohmann::json;
+constexpr std::size_t max_image_bytes = 64 * 1024 * 1024;
+
+template<class T>
+std::optional<T> positive_id(const std::string& value) {
+    T number{};
+    const auto end = value.data() + value.size();
+    const auto result = std::from_chars(value.data(), end, number);
+    if (result.ec != std::errc{} || result.ptr != end || number <= 0)
+        return std::nullopt;
+    return number;
+}
+
+void reply(httplib::Response& res, int status, const json& body) {
+    res.status = status;
+    res.set_header("Cache-Control", "no-store");
+    res.set_content(body.dump(), "application/json");
+}
+
+void error(httplib::Response& res, int status, const char* code) {
+    reply(res, status, {{"error", code}});
+}
+
+const char* state_name(TileState state) {
+    switch (state) {
+        case TileState::ready: return "ready";
+        case TileState::running: return "running";
+        case TileState::committing: return "committing";
+        case TileState::committed: return "committed";
+    }
+    throw std::logic_error("invalid tile state");
+}
+
+const char* operation_name(Operation op) {
+    switch (op) {
+        case Operation::gray: return "gray";
+        case Operation::invert: return "invert";
+        case Operation::blur: return "blur";
+    }
+    throw std::logic_error("invalid operation");
+}
+
+std::optional<Upload> validate_upload(const httplib::Request& req, httplib::Response& res) {
+    if (!req.is_multipart_form_data() || req.files.size() != 3 ||
+        req.files.count("image") != 1 || req.files.count("priority") != 1 ||
+        req.files.count("operation") != 1) {
+        error(res, 400, "invalid_upload_fields");
+        return std::nullopt;
+    }
+    const auto& image = req.files.find("image")->second.content;
+    const auto& operation = req.files.find("operation")->second.content;
+    const auto& priority = req.files.find("priority")->second.content;
+    if (image.size() > max_image_bytes) {
+        error(res, 413, "image_too_large");
+        return std::nullopt;
+    }
+    if (image.empty() || (operation != "gray" && operation != "invert" && operation != "blur") ||
+        (priority != "high" && priority != "normal")) {
+        error(res, 400, "invalid_upload_values");
+        return std::nullopt;
+    }
+    const auto op = operation == "gray" ? Operation::gray :
+                    operation == "invert" ? Operation::invert : Operation::blur;
+    return Upload{op, priority == "high" ? Priority::high : Priority::normal,
+                  Bytes(image.begin(), image.end())};
+}
+
+json attempt_ref(Attempt attempt) {
+    return {{"job_id", std::to_string(attempt.job_id)}, {"tile_id", std::to_string(attempt.tile_id)},
+            {"attempt_id", std::to_string(attempt.attempt_id)}};
+}
+
+} // namespace
+
+ServerView make_view(const Scheduler& scheduler, const std::vector<WorkerState>& workers,
+                     const std::map<std::uint64_t, std::string>& owners, Clock::time_point start) {
+    ServerView view{{}, json::array(), json::array()};
+    const auto offset = [start](Clock::time_point value) {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(value - start).count();
+    };
+    for (const auto& [id, job] : scheduler.jobs()) {
+        JobView item{owners.at(id), {{"job_id", std::to_string(id)},
+            {"priority", job.priority == Priority::high ? "high" : "normal"},
+            {"operation", operation_name(job.operation)}, {"committed_tiles", job.committed},
+            {"tile_count", job.tiles.size()}, {"tiles", json::array()}}, {}};
+        for (const auto& tile : job.tiles) {
+            const auto tile_id = item.history.size() + 1;
+            item.detail["tiles"].push_back({{"tile_id", std::to_string(tile_id)},
+                {"x", tile.rect.x}, {"y", tile.rect.y}, {"width", tile.rect.width},
+                {"height", tile.rect.height}, {"state", state_name(tile.state)}});
+            auto attempts = json::array();
+            for (const auto& record : tile.history) {
+                auto entry = attempt_ref(record.id);
+                entry["pid"] = record.pid;
+                entry["enqueued_ms"] = offset(record.enqueued);
+                entry["dispatched_ms"] = offset(record.dispatched);
+                entry["ended_ms"] = record.ended ? json(offset(*record.ended)) : json(nullptr);
+                entry["outcome"] = record.outcome;
+                attempts.push_back(std::move(entry));
+            }
+            item.history.push_back(std::move(attempts));
+        }
+        view.jobs.emplace(id, std::move(item));
+    }
+    for (const auto attempt : scheduler.ready_order(Clock::now()))
+        view.queue.push_back(attempt_ref(attempt));
+    for (const auto& worker : workers)
+        view.workers.push_back({{"pid", worker.pid}, {"ready", worker.ready},
+            {"stopping", worker.stopping},
+            {"assignment", worker.assignment ? attempt_ref(*worker.assignment) : json(nullptr)}});
+    return view;
+}
+
+void register_jobs(httplib::Server& server, Sessions& sessions, Snapshot snapshot,
+                   std::function<Termination(pid_t)> terminate) {
+    const auto admin = [&sessions](const auto& req, auto& res) {
+        const auto identity = authenticate_request(sessions, req, res);
+        if (!identity)
+            return false;
+        if (identity->role == Role::administrator)
+            return true;
+        error(res, 403, "administrator_required");
+        return false;
+    };
+    server.Get("/api/jobs", [&sessions, snapshot](const auto& req, auto& res) {
+        const auto identity = authenticate_request(sessions, req, res);
+        if (!identity)
+            return;
+        auto jobs = json::array();
+        const auto view = snapshot();
+        for (const auto& [id, item] : view->jobs) {
+            if (identity->can_access(item.owner)) {
+                auto summary = item.detail;
+                summary.erase("tiles");
+                jobs.push_back(std::move(summary));
+            }
+        }
+        reply(res, 200, {{"jobs", jobs}});
+    });
+
+    const auto job_route = [&sessions, snapshot](const auto& req, auto& res, auto handle) {
+        const auto identity = authenticate_request(sessions, req, res);
+        if (!identity)
+            return;
+        const auto id = positive_id<std::uint64_t>(req.matches[1].str());
+        if (!id) {
+            error(res, 400, "invalid_job_id");
+            return;
+        }
+        const auto view = snapshot();
+        const auto entry = view->jobs.find(*id);
+        if (entry == view->jobs.end() || !identity->can_access(entry->second.owner)) {
+            error(res, 404, "job_not_found");
+            return;
+        }
+        handle(entry->second);
+    };
+    server.Get(R"(/api/jobs/([^/]+))", [job_route](const auto& req, auto& res) {
+        job_route(req, res, [&](const JobView& job) { reply(res, 200, job.detail); });
+    });
+    server.Get(R"(/api/jobs/([^/]+)/tiles/([^/]+)/history)", [job_route](const auto& req, auto& res) {
+        job_route(req, res, [&](const JobView& job) {
+            const auto id = positive_id<std::uint64_t>(req.matches[2].str());
+            if (!id)
+                error(res, 400, "invalid_tile_id");
+            else if (*id > job.history.size())
+                error(res, 404, "tile_not_found");
+            else
+                reply(res, 200, {{"attempts", job.history.at(*id - 1)}});
+        });
+    });
+    server.Get(R"(/api/jobs/([^/]+)/download)", [job_route](const auto& req, auto& res) {
+        job_route(req, res, [&](const JobView&) { error(res, 503, "result_storage_unavailable"); });
+    });
+    server.Post("/api/jobs", [&sessions](const auto& req, auto& res) {
+        if (!authenticate_request(sessions, req, res))
+            return;
+        const auto upload = validate_upload(req, res);
+        if (!upload)
+            return;
+        try {
+            decode_image(upload->encoded);
+        } catch (const cv::Exception&) {
+            error(res, 400, "invalid_image");
+            return;
+        } catch (const std::invalid_argument&) {
+            error(res, 400, "invalid_image");
+            return;
+        }
+        error(res, 503, "job_storage_unavailable");
+    });
+    server.Get("/api/admin/state", [admin, snapshot](const auto& req, auto& res) {
+        if (!admin(req, res))
+            return;
+        const auto view = snapshot();
+        auto jobs = json::array();
+        for (const auto& [id, item] : view->jobs) {
+            auto job = item.detail;
+            job["owner"] = item.owner;
+            jobs.push_back(std::move(job));
+        }
+        reply(res, 200, {{"jobs", jobs}, {"queue", view->queue}, {"workers", view->workers}});
+    });
+    server.Post(R"(/api/admin/workers/([^/]+)/terminate)", [admin, terminate](const auto& req, auto& res) {
+        if (!admin(req, res))
+            return;
+        const auto pid = positive_id<pid_t>(req.matches[1].str());
+        if (!pid) {
+            error(res, 400, "invalid_pid");
+            return;
+        }
+        switch (terminate(*pid)) {
+            case Termination::accepted: reply(res, 202, {{"pid", *pid}}); break;
+            case Termination::not_busy: error(res, 409, "worker_not_busy"); break;
+            case Termination::unavailable: error(res, 503, "scheduler_unavailable"); break;
+        }
+    });
+}
+
+} // namespace pv

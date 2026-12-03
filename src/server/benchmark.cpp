@@ -75,7 +75,7 @@ void run(const char* executable, pv::Policy policy, const char* name, int repeat
         }
         std::cout << name << ',' << repeat << ',' << id << ','
                   << (job.priority == pv::Priority::high ? "high" : "normal") << ','
-                  << workload[id - 1].arrival.count() << ','
+                  << workload[id - 1].arrival.count() << ',' << ms(job.submitted - start) << ','
                   << ms(first - job.submitted) << ',' << ms(last - job.submitted) << ','
                   << ms(max_tile_wait) << '\n';
     }
@@ -87,7 +87,7 @@ int main(int argc, char** argv) {
     try {
         if (argc != 2)
             throw std::invalid_argument("usage: pv_schedule_benchmark ABS_WORKER_EXECUTABLE");
-        std::cout << "policy,repeat,job_id,priority,planned_arrival_ms,first_wait_ms,turnaround_ms,max_tile_wait_ms\n";
+        std::cout << "policy,repeat,job_id,priority,planned_arrival_ms,actual_arrival_ms,first_wait_ms,turnaround_ms,max_tile_wait_ms\n";
         for (int repeat = 1; repeat <= 3; ++repeat) {
             run(argv[1], pv::Policy::priority, "priority", repeat);
             run(argv[1], pv::Policy::fcfs, "fcfs", repeat);

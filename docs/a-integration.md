@@ -23,7 +23,7 @@ A 的 CMake 目标 `pv_scheduler` 链接 `pv_worker`。由同一个事件循环�
 
 构建时启用 `PV_BUILD_HTTP_AUTH` 后，`pv_http_auth` 提供 `register_login()` 和 `authenticate_request()`。部署方构造 `Sessions` 时提供 `user1`、`user2`、`admin` 的本地配置密码。两个普通用户的作业访问通过 `Identity::can_access(owner)` 判断。管理员专用路由另检查角色。
 
-`POST /api/login` 接收 JSON 字段 `username`、`password`，成功返回 `token`、`username`、`role`。受保护请求使用 `Authorization: Bearer <token>`。作业及管理员路由待 C/D 契约确认后注册到同一 HTTP 服务进程。
+`POST /api/login` 接收 JSON 字段 `username`、`password`，成功返回 `token`、`username`、`role`。受保护请求使用 `Authorization: Bearer <token>`。作业及管理员路由已注册到 pv_server。上传和下载的存储动作待接入 C/D。
 
 ## 联调顺序
 
@@ -33,3 +33,17 @@ A 的 CMake 目标 `pv_scheduler` 链接 `pv_worker`。由同一个事件循环�
 4. 接入服务端重启扫描，验证仅派发缺失图块，再运行完整系统调度实验。
 
 [进度、构建和实验命令](a-progress.md)
+
+## A 已实现的路由
+
+| 路由 | 当前行为 |
+| --- | --- |
+| GET /api/jobs | 返回本人作业摘要，管理员可查看全部。 |
+| GET /api/jobs/:id | 按归属返回详情、图块坐标、状态与完成数。 |
+| GET /api/jobs/:id/tiles/:tid/history | 按归属返回 attempt、PID、入队/派发/结束的进程相对毫秒时间及 outcome。 |
+| POST /api/jobs | multipart 接收 image、operation、priority。operation 为 gray/invert/blur，priority 为 normal/high。校验及解码通过后当前返回 503 job_storage_unavailable。 |
+| GET /api/jobs/:id/download | 校验归属，当前返回 503 result_storage_unavailable。 |
+| GET /api/admin/state | 仅管理员，返回 jobs、queue、workers。 |
+| POST /api/admin/workers/:pid/terminate | 仅管理员。调度线程调用 B，接受终止返回 202，空闲或不存在返回 409，调度不可用返回 503。 |
+
+作业、图块和 attempt ID 用十进制字符串。未登录返回 401，普通用户访问管理员接口返回 403，不存在或归属他人的作业统一返回 404。调度线程生成不可变快照，HTTP 线程读取快照。接入 C/D 后，在每批状态变更完成时刷新快照。最终 PNG 保存成功后才能开放下载。
