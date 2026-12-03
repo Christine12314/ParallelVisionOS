@@ -10,7 +10,7 @@ namespace pv {
 
 enum class Priority { normal, high };
 enum class Policy { priority, fcfs, sjf, aging };
-enum class TileState { ready, running, committing, committed };
+enum class TileState { ready, running, committing, committed, failed };
 
 struct AttemptRecord {
     Attempt id;
@@ -34,6 +34,7 @@ struct ScheduledJob {
     Clock::time_point submitted;
     std::size_t committed = 0;
     std::vector<ScheduledTile> tiles;
+    std::string failure;
 };
 
 // All methods are called by the owning event loop.
@@ -42,6 +43,10 @@ public:
     explicit Scheduler(Policy policy = Policy::priority, std::chrono::milliseconds aging_after = std::chrono::seconds(2));
     void submit(std::uint64_t job, Priority priority, Operation operation,
                 int width, int height, Clock::time_point now);
+    void fail_job(std::uint64_t job, std::string reason, Clock::time_point now);
+    void restore_job(std::uint64_t job, Priority priority, Operation operation,
+                     const std::vector<TileRect>& rects, const std::vector<bool>& committed,
+                     std::string failure, Clock::time_point now);
     std::optional<Attempt> next(Clock::time_point now) const;
     void dispatched(Attempt id, pid_t pid, Clock::time_point selected, Clock::time_point now);
     bool begin_commit(const TileResult& result);

@@ -60,6 +60,13 @@
         const jobs = state.jobs || [];
         const workers = state.workers || [];
         const queue = state.queue || [];
+        $("admin-recovery-events").innerHTML = (state.events || []).filter(event =>
+            event.type !== "tile_committed"
+        ).slice(-20).reverse().map(event =>
+            `<div class="history-item">${escapeHTML(event.time_ms)} ms
+            | ${escapeHTML(event.type)} | PID ${escapeHTML(event.pid)}
+            | ${escapeHTML(event.detail)}</div>`
+        ).join("") || "<p>暂无恢复事件</p>";
 
         $("stat-jobs").textContent = jobs.length;
         $("stat-workers").textContent = workers.length;

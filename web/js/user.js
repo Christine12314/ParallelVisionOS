@@ -6,6 +6,8 @@
     let detailInProgress = false;
     let historyRefreshInProgress = false;
     let lastHistoryRefresh = 0;
+    let previewKey = null;
+    const previews = new Map();
 
     function escapeHTML(value) {
         return String(value ?? "").replace(/[&<>"']/g, ch => ({
@@ -78,11 +80,36 @@
             $("progress-label").textContent =
                 `${done}/${total} (${percent.toFixed(1)}%)`;
 
-            drawTiles(job.tiles || []);
+            const tiles = job.tiles || [];
+            const token = PVApi.session.token;
+            const key = token + ":" + jobId;
+            if (key !== previewKey) {
+                for (const bitmap of previews.values()) bitmap.close();
+                previews.clear();
+                previewKey = key;
+            }
+            const missing = tiles.filter(tile => tile.state === "committed" && !previews.has(tile.tile_id));
+            await Promise.all(missing.slice(0, 4).map(async tile => {
+                try {
+                    const path = `/api/jobs/${encodeURIComponent(jobId)}/tiles/${encodeURIComponent(tile.tile_id)}/pixels`;
+                    const res = await fetch(path, {headers: {Authorization: `Bearer ${token}`}});
+                    if (!res.ok) return;
+                    const bitmap = await createImageBitmap(await res.blob());
+                    if (selectedJobId === jobId && PVApi.session.token === token)
+                        previews.set(tile.tile_id, bitmap);
+                    else
+                        bitmap.close();
+                } catch {
+                    // A subsequent poll retries the preview.
+                }
+            }));
+            if (selectedJobId !== jobId || PVApi.session.token !== token) return;
+            drawTiles(tiles.map(tile => ({...tile, bitmap: previews.get(tile.tile_id)})));
             if (Date.now() - lastHistoryRefresh >= 2000)
                 refreshHistory(jobId, job.tiles || []);
 
-            $("download-btn").disabled = done !== total || total === 0;
+            $("download-btn").disabled = job.result_ready !== true;
+            message("download-message", job.error ? `作业未完成：${job.error}` : "");
         } catch (error) {
             message("download-message", `详情获取失败：${error.message}`);
         } finally {
@@ -157,7 +184,8 @@
             ready: "#e5b64c",
             running: "#4385d6",
             committing: "#9567b7",
-            committed: "#42a078"
+            committed: "#42a078",
+            failed: "#b95f5f"
         };
 
         let pixelError = null;
@@ -170,7 +198,9 @@
             ctx.fillStyle = colors[tile.state] || "#999";
             ctx.fillRect(x, y, width, height);
 
-            if (tile.state === "committed" && tile.pixels !== undefined) {
+            if (tile.state === "committed" && tile.bitmap) {
+                ctx.drawImage(tile.bitmap, x, y, width, height);
+            } else if (tile.state === "committed" && tile.pixels !== undefined) {
                 try {
                     drawTilePixels(ctx, tile, x, y, width, height);
                 } catch (error) {
@@ -187,12 +217,12 @@
         });
 
         const hasPixels = tiles.some(
-            tile => tile.state === "committed" && tile.pixels !== undefined
+            tile => tile.state === "committed" && (tile.bitmap || tile.pixels !== undefined)
         );
         $("tile-pixel-hint").textContent = pixelError || (
             hasPixels
                 ? "绿色图块已显示提交的像素数据；其余图块显示调度状态。"
-                : "当前 API 仅提供图块状态；接入像素载荷后，已提交图块将显示真实像素。"
+                : "等待已提交图块的预览。"
         );
     }
 
@@ -270,9 +300,7 @@
             } catch (error) {
                 message(
                     "upload-message",
-                    error.status === 503
-                        ? "后端存储接口尚未接通（job_storage_unavailable），等待 C 模块联调。"
-                        : `提交失败：${error.message}`
+                    `提交失败：${error.message}`
                 );
             }
         });

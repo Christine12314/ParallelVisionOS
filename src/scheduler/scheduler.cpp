@@ -19,13 +19,55 @@ void Scheduler::submit(std::uint64_t job, Priority priority, Operation operation
     if (!job || jobs_.count(job))
         throw std::invalid_argument("invalid or duplicate job ID");
     result_channels(operation); // Validate before publishing the job.
-    ScheduledJob state{priority, operation, now, 0, {}};
+    ScheduledJob state{priority, operation, now, 0, {}, {}};
     for (auto rect : split_image(width, height))
         state.tiles.push_back({rect, TileState::ready, 0, {}});
     const auto count = state.tiles.size();
     jobs_.emplace(job, std::move(state));
-    for (std::size_t i = 1; i <= count; ++i)
-        enqueue(job, i, now);
+    auto& queue = priority == Priority::high ? high_ : normal_;
+    const auto original_size = queue.size();
+    try {
+        for (std::size_t i = 1; i <= count; ++i)
+            enqueue(job, i, now);
+    } catch (...) {
+        while (queue.size() > original_size)
+            queue.pop_back();
+        jobs_.erase(job);
+        throw;
+    }
+}
+
+void Scheduler::restore_job(std::uint64_t id, Priority priority, Operation operation,
+                            const std::vector<TileRect>& rects, const std::vector<bool>& committed,
+                            std::string failure, Clock::time_point now) {
+    if (rects.size() != committed.size())
+        throw std::invalid_argument("stored tile state does not match manifest");
+    ScheduledJob job{priority, operation, now, 0, {}, std::move(failure)};
+    for (std::size_t i = 0; i < rects.size(); ++i) {
+        job.tiles.push_back({rects[i], committed[i] ? TileState::committed : TileState::failed, 0, {}});
+        job.committed += committed[i];
+    }
+    if (!jobs_.emplace(id, std::move(job)).second)
+        throw std::logic_error("duplicate stored job");
+}
+
+void Scheduler::fail_job(std::uint64_t id, std::string reason, Clock::time_point now) {
+    auto& job = jobs_.at(id);
+    job.failure = std::move(reason);
+    for (auto* queue : {&high_, &normal_}) {
+        queue->erase(std::remove_if(queue->begin(), queue->end(), [id](const auto& item) {
+            return item.job == id;
+        }), queue->end());
+    }
+    for (auto& tile : job.tiles) {
+        if (tile.state == TileState::committed)
+            continue;
+        tile.state = TileState::failed;
+        if (!tile.history.empty() && !tile.history.back().ended) {
+            tile.history.back().ended = now;
+            tile.history.back().outcome = job.failure;
+        }
+    }
 }
 
 void Scheduler::enqueue(std::uint64_t job, std::uint64_t tile, Clock::time_point now) {

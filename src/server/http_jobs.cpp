@@ -36,6 +36,7 @@ const char* state_name(TileState state) {
         case TileState::running: return "running";
         case TileState::committing: return "committing";
         case TileState::committed: return "committed";
+        case TileState::failed: return "failed";
     }
     throw std::logic_error("invalid tile state");
 }
@@ -91,7 +92,8 @@ ServerView make_view(const Scheduler& scheduler, const std::vector<WorkerState>&
         JobView item{owners.at(id), {{"job_id", std::to_string(id)},
             {"priority", job.priority == Priority::high ? "high" : "normal"},
             {"operation", operation_name(job.operation)}, {"committed_tiles", job.committed},
-            {"tile_count", job.tiles.size()}, {"tiles", json::array()}}, {}};
+            {"tile_count", job.tiles.size()}, {"tiles", json::array()}, {"error", job.failure},
+            {"result_ready", false}}, {}};
         for (const auto& tile : job.tiles) {
             const auto tile_id = item.history.size() + 1;
             item.detail["tiles"].push_back({{"tile_id", std::to_string(tile_id)},
@@ -121,7 +123,7 @@ ServerView make_view(const Scheduler& scheduler, const std::vector<WorkerState>&
 }
 
 void register_jobs(httplib::Server& server, Sessions& sessions, Snapshot snapshot,
-                   std::function<Termination(pid_t)> terminate) {
+                   std::function<Termination(pid_t)> terminate, SubmitJob submit, ReadJob read) {
     const auto admin = [&sessions](const auto& req, auto& res) {
         const auto identity = authenticate_request(sessions, req, res);
         if (!identity)
@@ -162,13 +164,13 @@ void register_jobs(httplib::Server& server, Sessions& sessions, Snapshot snapsho
             error(res, 404, "job_not_found");
             return;
         }
-        handle(entry->second);
+        handle(entry->second, *id);
     };
     server.Get(R"(/api/jobs/([^/]+))", [job_route](const auto& req, auto& res) {
-        job_route(req, res, [&](const JobView& job) { reply(res, 200, job.detail); });
+        job_route(req, res, [&](const JobView& job, auto) { reply(res, 200, job.detail); });
     });
     server.Get(R"(/api/jobs/([^/]+)/tiles/([^/]+)/history)", [job_route](const auto& req, auto& res) {
-        job_route(req, res, [&](const JobView& job) {
+        job_route(req, res, [&](const JobView& job, auto) {
             const auto id = positive_id<std::uint64_t>(req.matches[2].str());
             if (!id)
                 error(res, 400, "invalid_tile_id");
@@ -178,13 +180,36 @@ void register_jobs(httplib::Server& server, Sessions& sessions, Snapshot snapsho
                 reply(res, 200, {{"attempts", job.history.at(*id - 1)}});
         });
     });
-    server.Get(R"(/api/jobs/([^/]+)/download)", [job_route](const auto& req, auto& res) {
-        job_route(req, res, [&](const JobView&) { error(res, 503, "result_storage_unavailable"); });
+    server.Get(R"(/api/jobs/([^/]+)/download)", [job_route, read](const auto& req, auto& res) {
+        job_route(req, res, [&](const JobView& job, auto id) {
+            if (!read)
+                error(res, 503, "result_storage_unavailable");
+            else if (!job.detail.at("result_ready").get<bool>())
+                error(res, 409, "result_not_ready");
+            else
+                read(id, 0, res);
+        });
     });
-    server.Post("/api/jobs", [&sessions](const auto& req, auto& res) {
-        if (!authenticate_request(sessions, req, res))
+    server.Get(R"(/api/jobs/([^/]+)/tiles/([^/]+)/pixels)", [job_route, read](const auto& req, auto& res) {
+        job_route(req, res, [&](const JobView& job, auto id) {
+            const auto tile = positive_id<std::uint64_t>(req.matches[2].str());
+            if (!tile)
+                error(res, 400, "invalid_tile_id");
+            else if (*tile > job.history.size())
+                error(res, 404, "tile_not_found");
+            else if (job.detail.at("tiles").at(*tile - 1).at("state") != "committed")
+                error(res, 409, "tile_not_committed");
+            else if (!read)
+                error(res, 503, "result_storage_unavailable");
+            else
+                read(id, *tile, res);
+        });
+    });
+    server.Post("/api/jobs", [&sessions, submit](const auto& req, auto& res) {
+        const auto identity = authenticate_request(sessions, req, res);
+        if (!identity)
             return;
-        const auto upload = validate_upload(req, res);
+        auto upload = validate_upload(req, res);
         if (!upload)
             return;
         try {
@@ -196,7 +221,10 @@ void register_jobs(httplib::Server& server, Sessions& sessions, Snapshot snapsho
             error(res, 400, "invalid_image");
             return;
         }
-        error(res, 503, "job_storage_unavailable");
+        if (submit)
+            submit(*identity, std::move(*upload), res);
+        else
+            error(res, 503, "job_storage_unavailable");
     });
     server.Get("/api/admin/state", [admin, snapshot](const auto& req, auto& res) {
         if (!admin(req, res))
@@ -208,7 +236,7 @@ void register_jobs(httplib::Server& server, Sessions& sessions, Snapshot snapsho
             job["owner"] = item.owner;
             jobs.push_back(std::move(job));
         }
-        reply(res, 200, {{"jobs", jobs}, {"queue", view->queue}, {"workers", view->workers}});
+        reply(res, 200, {{"jobs", jobs}, {"queue", view->queue}, {"workers", view->workers}, {"events", view->events}});
     });
     server.Post(R"(/api/admin/workers/([^/]+)/terminate)", [admin, terminate](const auto& req, auto& res) {
         if (!admin(req, res))

@@ -1,4 +1,6 @@
 #include "http_jobs.hpp"
+#include "parallelvision/recovery_controller.hpp"
+#include "parallelvision/storage.hpp"
 
 #include <atomic>
 #include <charconv>
@@ -6,64 +8,86 @@
 #include <cstdlib>
 #include <future>
 #include <iostream>
+#include <limits>
+#include <set>
 #include <thread>
 
 namespace {
 
 using namespace std::chrono_literals;
+using namespace pv;
+using oslab::fs::ErrorCode;
+using oslab::fs::FsError;
+using nlohmann::json;
 volatile std::sig_atomic_t stopping = 0;
 
 void stop_requested(int) { stopping = 1; }
 
-class TerminationQueue {
+class CommandQueue {
 public:
-    pv::Termination request(pid_t pid) {
-        std::future<pv::Termination> result;
+    template<class F>
+    auto request(F work) -> std::optional<std::invoke_result_t<F>> {
+        auto task = std::make_shared<std::packaged_task<std::invoke_result_t<F>()>>(std::move(work));
+        auto result = task->get_future();
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (closed_ || pending_.size() >= 32)
-                return pv::Termination::unavailable;
-            auto& command = pending_.emplace_back();
-            command.pid = pid;
-            result = command.result.get_future();
+                return std::nullopt;
+            pending_.emplace_back([task = std::move(task)] { (*task)(); });
         }
-        return result.get();
+        try {
+            return result.get();
+        } catch (const std::future_error&) {
+            return std::nullopt;
+        }
     }
 
-    void run(pv::DispatchLoop& loop) {
-        std::deque<Command> commands;
+    void run() {
+        std::deque<std::function<void()>> commands;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             commands.swap(pending_);
         }
-        for (auto& command : commands) {
-            try {
-                command.result.set_value(loop.terminate_worker(command.pid) ?
-                    pv::Termination::accepted : pv::Termination::not_busy);
-            } catch (const std::exception& error) {
-                std::cerr << "Could not stop worker: " << error.what() << '\n';
-                command.result.set_value(pv::Termination::unavailable);
-            }
-        }
+        for (auto& command : commands)
+            command();
     }
 
     void close() {
         std::lock_guard<std::mutex> lock(mutex_);
         closed_ = true;
-        for (auto& command : pending_)
-            command.result.set_value(pv::Termination::unavailable);
         pending_.clear();
     }
 
 private:
-    struct Command {
-        pid_t pid = 0;
-        std::promise<pv::Termination> result;
-    };
     std::mutex mutex_;
-    std::deque<Command> pending_;
+    std::deque<std::function<void()>> pending_;
     bool closed_ = false;
 };
+
+httplib::Response json_response(int status, const json& payload) {
+    httplib::Response response;
+    response.status = status;
+    response.set_header("Cache-Control", "no-store");
+    response.set_content(payload.dump(), "application/json");
+    return response;
+}
+
+httplib::Response error_response(int status, const char* code) {
+    return json_response(status, {{"error", code}});
+}
+
+const char* storage_error(const FsError& error) {
+    return oslab::fs::error_name(error.code());
+}
+
+httplib::Response storage_response(const FsError& error) {
+    switch (error.code()) {
+        case ErrorCode::no_space: return error_response(507, storage_error(error));
+        case ErrorCode::file_too_large: return error_response(413, storage_error(error));
+        case ErrorCode::invalid_argument: return error_response(400, storage_error(error));
+        default: return error_response(503, storage_error(error));
+    }
+}
 
 std::string password(const char* key) {
     const auto* value = std::getenv(key);
@@ -72,40 +96,241 @@ std::string password(const char* key) {
     return value;
 }
 
-int port_number(std::string_view input) {
-    int port{};
+int bounded_number(std::string_view input, int min, int max, const char* label) {
+    int number{};
     const auto end = input.data() + input.size();
-    const auto result = std::from_chars(input.data(), end, port);
-    if (result.ec != std::errc{} || result.ptr != end || port < 1 || port > 65535)
-        throw std::invalid_argument("port must be between 1 and 65535");
-    return port;
+    const auto result = std::from_chars(input.data(), end, number);
+    if (result.ec != std::errc{} || result.ptr != end || number < min || number > max)
+        throw std::invalid_argument(std::string("invalid ") + label);
+    return number;
 }
 
-int serve(const std::filesystem::path& worker, int port) {
-    // OpenCV reads its pixel cap before the upload decoder is used.
+class JobService {
+public:
+    JobService(DispatchLoop& loop, oslab::fs::FileSystem& fs)
+        : loop_(loop), storage_(fs), recovery_(loop, [this](const TileResult& result) {
+            try {
+                storage_.store_tile(result);
+                return true;
+            } catch (const FsError& error) {
+                commit_error_ = error.code();
+                throw;
+            }
+        }) {
+        for (const auto& entry : fs.list("/jobs")) {
+            std::uint64_t id{};
+            const auto* end = entry.name.data() + entry.name.size();
+            const auto parsed = std::from_chars(entry.name.data(), end, id);
+            if (entry.type != oslab::fs::NodeType::directory || !id ||
+                parsed.ec != std::errc{} || parsed.ptr != end || std::to_string(id) != entry.name)
+                continue;
+            last_id_ = std::max(last_id_, id);
+            try {
+                restore(id);
+            } catch (const FsError& error) {
+                std::cerr << "Skipping stored job " << id << ": " << error.what() << '\n';
+            }
+        }
+    }
+
+    httplib::Response submit(const std::string& owner, const Upload& upload) {
+        if (last_id_ == std::numeric_limits<std::uint64_t>::max())
+            return error_response(503, "job_ids_exhausted");
+        const auto id = ++last_id_;
+        try {
+            const auto manifest = storage_.create_job(id, owner, upload.operation, upload.priority,
+                                                      upload.encoded);
+            try {
+                owners_.emplace(id, owner);
+                loop_.scheduler().submit(id, manifest.priority, manifest.operation,
+                                         manifest.width, manifest.height, Clock::now());
+            } catch (...) {
+                owners_.erase(id);
+                storage_.discard_unsubmitted(id);
+                throw;
+            }
+            return json_response(201, {{"job_id", std::to_string(id)}});
+        } catch (const FsError& error) {
+            return storage_response(error);
+        }
+    }
+
+    httplib::Response read(std::uint64_t id, std::uint64_t tile) {
+        try {
+            const auto bytes = tile ? encode_png(storage_.read_tile(id, tile).result.image)
+                                    : storage_.read_result(id);
+            httplib::Response response;
+            response.status = 200;
+            response.set_header("Cache-Control", "private, no-store");
+            if (!tile)
+                response.set_header("Content-Disposition", "attachment; filename=job-" +
+                                    std::to_string(id) + ".png");
+            response.set_content(std::string(bytes.begin(), bytes.end()), "image/png");
+            return response;
+        } catch (const FsError& error) {
+            return storage_response(error);
+        }
+    }
+
+    void step() {
+        loop_.step(20ms, [&](std::uint64_t id) -> const Image& {
+            if (source_id_ != id) {
+                source_ = storage_.read_source(id);
+                source_id_ = id;
+            }
+            return source_;
+        }, [&](TileResult&& result) {
+            const auto id = result.attempt.job_id;
+            commit_error_.reset();
+            const auto disposition = recovery_.on_result(std::move(result));
+            if (disposition == ResultDisposition::requeued) {
+                // C reports persistent storage failures. Remove D's immediate requeue
+                // before this event loop can dispatch it again.
+                fail(id, commit_error_ ? oslab::fs::error_name(*commit_error_) : "tile_storage_failed");
+            } else if (disposition == ResultDisposition::committed) {
+                const auto& job = loop_.scheduler().jobs().at(id);
+                if (job.committed == job.tiles.size()) {
+                    try {
+                        storage_.finalize(id);
+                        ready_.insert(id);
+                    } catch (const FsError& error) {
+                        fail(id, storage_error(error));
+                    } catch (const std::exception& error) {
+                        std::cerr << "Finalize failed for job " << id << ": " << error.what() << '\n';
+                        fail(id, "finalize_failed");
+                    }
+                    release_source(id);
+                }
+            }
+        }, [&](const WorkerExit& exit) {
+            recovery_.on_worker_exit(exit);
+            if (exit.assignment && exit.assignment->attempt_id >= 3) {
+                const auto& job = loop_.scheduler().jobs().at(exit.assignment->job_id);
+                const auto& tile = job.tiles.at(exit.assignment->tile_id - 1);
+                if (tile.state == TileState::ready && tile.attempt == exit.assignment->attempt_id)
+                    fail(exit.assignment->job_id, "worker_retry_limit");
+            }
+        }, [&](std::uint64_t id, const std::exception& error) {
+            std::cerr << "Cannot load source for job " << id << ": " << error.what() << '\n';
+            fail(id, "source_read_failed");
+        });
+    }
+
+    std::shared_ptr<const ServerView> snapshot() const {
+        auto view = make_view(loop_.scheduler(),
+                              loop_.workers(), owners_, start_);
+        for (const auto id : ready_)
+            view.jobs.at(id).detail["result_ready"] = true;
+        const auto& events = recovery_.events();
+        for (std::size_t i = events.size() > 100 ? events.size() - 100 : 0; i < events.size(); ++i) {
+            const auto& event = events[i];
+            json item{{"type", event.type}, {"pid", event.pid}, {"detail", event.detail},
+                {"time_ms", std::chrono::duration_cast<std::chrono::milliseconds>(event.time - start_).count()}};
+            if (event.attempt) {
+                item["job_id"] = std::to_string(event.attempt->job_id);
+                item["tile_id"] = std::to_string(event.attempt->tile_id);
+                item["attempt_id"] = std::to_string(event.attempt->attempt_id);
+            }
+            view.events.push_back(std::move(item));
+        }
+        return std::make_shared<const ServerView>(std::move(view));
+    }
+
+private:
+    void restore(std::uint64_t id) {
+        const auto manifest = storage_.manifest(id);
+        bool complete = false;
+        try {
+            storage_.read_result(id);
+            complete = true;
+        } catch (const FsError& error) {
+            if (error.code() != ErrorCode::not_found)
+                throw;
+        }
+        std::vector<bool> committed(manifest.tiles.size(), complete);
+        if (!complete) {
+            for (std::size_t i = 0; i < committed.size(); ++i) {
+                try {
+                    storage_.read_tile(id, i + 1);
+                    committed[i] = true;
+                } catch (const FsError& error) {
+                    if (error.code() != ErrorCode::not_found)
+                        throw;
+                }
+            }
+        }
+        owners_.emplace(id, manifest.owner);
+        loop_.scheduler().restore_job(id, manifest.priority, manifest.operation, manifest.tiles,
+                                     committed, complete ? "" : "interrupted", Clock::now());
+        if (complete)
+            ready_.insert(id);
+    }
+
+    void release_source(std::uint64_t id) {
+        if (source_id_ == id) {
+            source_ = {};
+            source_id_ = 0;
+        }
+    }
+
+    void fail(std::uint64_t id, const char* error) {
+        loop_.scheduler().fail_job(id, error, Clock::now());
+        release_source(id);
+    }
+
+    DispatchLoop& loop_;
+    storage::JobStorage storage_;
+    RecoveryController recovery_;
+    std::optional<ErrorCode> commit_error_;
+    Clock::time_point start_ = Clock::now();
+    std::map<std::uint64_t, std::string> owners_;
+    std::set<std::uint64_t> ready_;
+    std::uint64_t last_id_ = 0, source_id_ = 0;
+    Image source_{};
+};
+
+int serve(const std::filesystem::path& worker, const std::string& disk, int port, int delay) {
     if (setenv("OPENCV_IO_MAX_IMAGE_PIXELS", "33554432", 1) != 0)
         throw std::runtime_error("could not set image pixel limit");
-    pv::Sessions sessions(password("PV_USER1_PASSWORD"), password("PV_USER2_PASSWORD"),
-                          password("PV_ADMIN_PASSWORD"));
+    Sessions sessions(password("PV_USER1_PASSWORD"), password("PV_USER2_PASSWORD"),
+                      password("PV_ADMIN_PASSWORD"));
     for (const auto* key : {"PV_USER1_PASSWORD", "PV_USER2_PASSWORD", "PV_ADMIN_PASSWORD"})
         unsetenv(key);
-    pv::DispatchLoop loop(worker);
-    TerminationQueue commands;
-    const auto start = pv::Clock::now();
-    const std::map<std::uint64_t, std::string> owners;
-    const auto view = [&] {
-        return std::make_shared<const pv::ServerView>(
-            pv::make_view(loop.scheduler(), loop.workers(), owners, start));
-    };
-    auto snapshot = view();
+    oslab::fs::FileSystem fs(disk);
+    DispatchLoop loop(worker, Policy::priority, std::chrono::milliseconds(delay));
+    JobService jobs(loop, fs);
+    CommandQueue commands;
+    auto snapshot = jobs.snapshot();
+    const auto publish = [&] { std::atomic_store(&snapshot, jobs.snapshot()); };
+
     httplib::Server server;
     server.new_task_queue = [] { return new httplib::ThreadPool(4); };
     server.set_payload_max_length(65 * 1024 * 1024);
     server.set_read_timeout(5);
     server.set_write_timeout(5);
-    pv::register_login(server, sessions);
-    pv::register_jobs(server, sessions, [&] { return std::atomic_load(&snapshot); },
-                      [&](pid_t pid) { return commands.request(pid); });
+    if (!server.set_mount_point("/", "web"))
+        throw std::runtime_error("run pv_server from the repository root with web/ present");
+    register_login(server, sessions);
+    register_jobs(server, sessions, [&] { return std::atomic_load(&snapshot); },
+        [&](pid_t pid) {
+            return commands.request([&, pid] {
+                return loop.terminate_worker(pid) ? Termination::accepted : Termination::not_busy;
+            }).value_or(Termination::unavailable);
+        },
+        [&](const Identity& identity, Upload&& upload, httplib::Response& response) {
+            auto result = commands.request([&, owner = identity.username, data = std::move(upload)] {
+                auto reply = jobs.submit(owner, data);
+                if (reply.status == 201)
+                    publish();
+                return reply;
+            });
+            response = result ? std::move(*result) : error_response(503, "scheduler_unavailable");
+        },
+        [&](std::uint64_t id, std::uint64_t tile, httplib::Response& response) {
+            auto result = commands.request([&, id, tile] { return jobs.read(id, tile); });
+            response = result ? std::move(*result) : error_response(503, "scheduler_unavailable");
+        });
+
     if (!server.bind_to_port("127.0.0.1", port))
         throw std::runtime_error("could not bind local server port");
 
@@ -125,26 +350,21 @@ int serve(const std::filesystem::path& worker, int port) {
     };
     std::cout << "Listening on http://127.0.0.1:" << port << std::endl;
     try {
-        const auto source = [](std::uint64_t) -> const pv::Image& {
-            throw std::logic_error("job storage adapter is not connected");
-        };
+        auto next_publish = Clock::now();
         while (!stopping && !listener_done) {
-            commands.run(loop);
-            bool worker_exited = false;
-            loop.step(20ms, source, [](pv::TileResult&&) {
-                throw std::logic_error("job commit adapter is not connected");
-            }, [&](const pv::WorkerExit& exit) {
-                std::cerr << "Worker exited: " << exit.pid << '\n';
-                worker_exited = true;
-            });
-            if (worker_exited)
-                std::atomic_store(&snapshot, view());
+            commands.run();
+            jobs.step();
+            if (Clock::now() >= next_publish) {
+                publish();
+                next_publish = Clock::now() + 100ms;
+            }
         }
     } catch (...) {
         shutdown();
         throw;
     }
     shutdown();
+    fs.close();
     return listener_ok ? 0 : 1;
 }
 
@@ -152,11 +372,13 @@ int serve(const std::filesystem::path& worker, int port) {
 
 int main(int argc, char** argv) {
     try {
-        if (argc < 2 || argc > 3)
-            throw std::invalid_argument("usage: pv_server WORKER_EXECUTABLE [PORT]");
+        if (argc < 3 || argc > 4)
+            throw std::invalid_argument("usage: pv_server WORKER_EXECUTABLE DISK_IMAGE [PORT]");
         std::signal(SIGINT, stop_requested);
         std::signal(SIGTERM, stop_requested);
-        return serve(argv[1], argc == 3 ? port_number(argv[2]) : 8080);
+        const auto* delay = std::getenv("PV_WORKER_DELAY_MS");
+        return serve(argv[1], argv[2], argc == 4 ? bounded_number(argv[3], 1, 65535, "port") : 8080,
+                     delay ? bounded_number(delay, 0, 30000, "worker delay") : 0);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

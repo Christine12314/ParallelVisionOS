@@ -18,6 +18,7 @@ struct ServerView {
     std::map<std::uint64_t, JobView> jobs;
     nlohmann::json queue;
     nlohmann::json workers;
+    nlohmann::json events = nlohmann::json::array();
 };
 
 struct Upload {
@@ -31,7 +32,10 @@ enum class Termination { accepted, not_busy, unavailable };
 
 ServerView make_view(const Scheduler& scheduler, const std::vector<WorkerState>& workers,
                      const std::map<std::uint64_t, std::string>& owners, Clock::time_point start);
+using SubmitJob = std::function<void(const Identity&, Upload&&, httplib::Response&)>;
+using ReadJob = std::function<void(std::uint64_t, std::uint64_t, httplib::Response&)>;
+
 void register_jobs(httplib::Server& server, Sessions& sessions, Snapshot snapshot,
-                   std::function<Termination(pid_t)> terminate);
+                   std::function<Termination(pid_t)> terminate, SubmitJob submit = {}, ReadJob read = {});
 
 } // namespace pv
