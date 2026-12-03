@@ -1,0 +1,165 @@
+
+(() => {
+    const $ = id => document.getElementById(id);
+
+    let lastHistoryRefresh = 0;
+
+    function escapeHTML(value) {
+        return String(value ?? "").replace(/[&<>"']/g, ch => ({
+            "&": "&amp;",
+            "<": "&lt;",
+            ">": "&gt;",
+            '"': "&quot;",
+            "'": "&#39;"
+        })[ch]);
+    }
+
+    async function loadHistory(jobs) {
+        const events = [];
+
+        for (const job of jobs) {
+            for (const tile of job.tiles || []) {
+                try {
+                    const data = await PVApi.request(
+                        `/api/jobs/${job.job_id}/tiles/${tile.tile_id}/history`
+                    );
+
+                    for (const attempt of data.attempts || []) {
+                        events.push({
+                            jobId: job.job_id,
+                            tileId: tile.tile_id,
+                            ...attempt
+                        });
+                    }
+                } catch {}
+            }
+        }
+
+        events.sort((a, b) =>
+            (a.dispatched_ms || 0) - (b.dispatched_ms || 0)
+        );
+
+        $("admin-history").innerHTML = events.map(item => `
+            <div class="history-item">
+                <strong>Job ${escapeHTML(item.jobId)}
+                    / Tile ${escapeHTML(item.tileId)}</strong>
+                <div>
+                    Attempt ${escapeHTML(item.attempt_id)}
+                    | PID ${escapeHTML(item.pid)}
+                    | ${escapeHTML(item.outcome)}
+                </div>
+                <div class="hint">
+                    派发：${escapeHTML(item.dispatched_ms)} ms
+                    | 结束：${escapeHTML(item.ended_ms ?? "执行中")} ms
+                </div>
+            </div>
+        `).join("") || "<p>暂无执行历史</p>";
+    }
+
+    function render(state) {
+        const jobs = state.jobs || [];
+        const workers = state.workers || [];
+        const queue = state.queue || [];
+
+        $("stat-jobs").textContent = jobs.length;
+        $("stat-workers").textContent = workers.length;
+        $("stat-busy").textContent = workers.filter(
+            worker => worker.assignment !== null
+        ).length;
+        $("stat-queue").textContent = queue.length;
+
+        $("worker-list").innerHTML = workers.map(worker => {
+            const busy = worker.assignment !== null;
+            const assignment = worker.assignment;
+
+            return `
+                <tr>
+                    <td>${escapeHTML(worker.pid)}</td>
+                    <td>
+                        ${worker.stopping ? "停止中" :
+                          busy ? "忙碌" :
+                          worker.ready ? "空闲" : "未就绪"}
+                    </td>
+                    <td>
+                        ${assignment
+                            ? `Job ${escapeHTML(assignment.job_id)}
+                               / Tile ${escapeHTML(assignment.tile_id)}
+                               / Attempt ${escapeHTML(assignment.attempt_id)}`
+                            : "-"}
+                    </td>
+                    <td>
+                        <button class="danger"
+                            data-pid="${escapeHTML(worker.pid)}"
+                            ${!busy || worker.stopping ? "disabled" : ""}>
+                            终止
+                        </button>
+                    </td>
+                </tr>
+            `;
+        }).join("") || "<tr><td colspan='4'>暂无 Worker</td></tr>";
+
+        $("admin-jobs").innerHTML = jobs.map(job => `
+            <tr>
+                <td>${escapeHTML(job.job_id)}</td>
+                <td>${escapeHTML(job.owner)}</td>
+                <td>${escapeHTML(job.operation)}</td>
+                <td>${escapeHTML(job.priority)}</td>
+                <td>${job.committed_tiles}/${job.tile_count}</td>
+            </tr>
+        `).join("") || "<tr><td colspan='5'>暂无作业</td></tr>";
+
+        $("queue-list").innerHTML = queue.map(item => `
+            <div class="queue-item">
+                Job ${escapeHTML(item.job_id)}
+                | Tile ${escapeHTML(item.tile_id)}
+                | Attempt ${escapeHTML(item.attempt_id)}
+            </div>
+        `).join("") || "<p>当前没有等待任务</p>";
+    }
+
+    async function refresh() {
+        try {
+            const state = await PVApi.request("/api/admin/state");
+            render(state);
+
+            const now = Date.now();
+
+            if (now - lastHistoryRefresh >= 2000) {
+                lastHistoryRefresh = now;
+                await loadHistory(state.jobs || []);
+            }
+        } catch (error) {
+            $("admin-message").textContent =
+                `管理员状态获取失败：${error.message}`;
+        }
+    }
+
+    function bind() {
+        $("worker-list").addEventListener("click", async event => {
+            const button = event.target.closest("[data-pid]");
+            if (!button || button.disabled) return;
+
+            const pid = button.dataset.pid;
+
+            if (!confirm(`确定终止 Worker ${pid} 吗？`))
+                return;
+
+            try {
+                await PVApi.request(
+                    `/api/admin/workers/${encodeURIComponent(pid)}/terminate`,
+                    { method: "POST" }
+                );
+
+                $("admin-message").textContent =
+                    `已接受终止请求：PID ${pid}`;
+
+                await refresh();
+            } catch (error) {
+                $("admin-message").textContent =
+                    `终止失败：${error.message}`;
+            }
+        });
+    }
+
+    window.AdminUI = { bind, refresh };
+})();
