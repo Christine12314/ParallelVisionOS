@@ -1,0 +1,77 @@
+#pragma once
+
+#include "parallelvision/worker.hpp"
+
+#include <deque>
+#include <map>
+#include <string>
+
+namespace pv {
+
+enum class Priority { normal, high };
+enum class Policy { priority, fcfs, sjf, aging };
+enum class TileState { ready, running, committing, committed };
+
+struct AttemptRecord {
+    Attempt id;
+    pid_t pid;
+    Clock::time_point enqueued;
+    Clock::time_point dispatched;
+    std::optional<Clock::time_point> ended;
+    std::string outcome;
+};
+
+struct ScheduledTile {
+    TileRect rect;
+    TileState state = TileState::ready;
+    std::uint64_t attempt = 0;
+    std::vector<AttemptRecord> history;
+};
+
+struct ScheduledJob {
+    Priority priority;
+    Operation operation;
+    Clock::time_point submitted;
+    std::size_t committed = 0;
+    std::vector<ScheduledTile> tiles;
+};
+
+// All methods are called by the owning event loop.
+class Scheduler {
+public:
+    explicit Scheduler(Policy policy = Policy::priority, std::chrono::milliseconds aging_after = std::chrono::seconds(2));
+    void submit(std::uint64_t job, Priority priority, Operation operation,
+                int width, int height, Clock::time_point now);
+    std::optional<Attempt> next(Clock::time_point now) const;
+    void dispatched(Attempt id, pid_t pid, Clock::time_point selected, Clock::time_point now);
+    bool begin_commit(const TileResult& result);
+    bool committed(Attempt id, Clock::time_point now);
+    bool retry(Attempt id, pid_t pid, Clock::time_point now, std::string reason);
+
+    const std::map<std::uint64_t, ScheduledJob>& jobs() const { return jobs_; }
+    std::vector<Attempt> ready_order(Clock::time_point now) const;
+    std::size_t ready_count() const { return high_.size() + normal_.size(); }
+
+private:
+    struct Ready {
+        std::uint64_t job;
+        std::uint64_t tile;
+        std::uint64_t sequence;
+        std::uint64_t cost;
+        Clock::time_point enqueued;
+    };
+
+    ScheduledTile* find(Attempt id);
+    void enqueue(std::uint64_t job, std::uint64_t tile, Clock::time_point now);
+    bool before(const Ready& left, const Ready& right, Clock::time_point now) const;
+    const Ready* front(Clock::time_point now) const;
+    Attempt candidate(const Ready& entry) const;
+
+    Policy policy_;
+    std::chrono::milliseconds aging_after_;
+    std::uint64_t sequence_ = 0;
+    std::map<std::uint64_t, ScheduledJob> jobs_;
+    std::deque<Ready> high_, normal_;
+};
+
+} // namespace pv

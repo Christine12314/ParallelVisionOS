@@ -1,0 +1,34 @@
+#pragma once
+
+#include "parallelvision/scheduler.hpp"
+
+#include <functional>
+
+namespace pv {
+
+// Construct and use on the server's single event-loop thread.
+class DispatchLoop {
+public:
+    using Source = std::function<const Image&(std::uint64_t)>;
+    using OnResult = std::function<void(TileResult&&)>;
+    using OnExit = std::function<void(const WorkerExit&)>;
+
+    explicit DispatchLoop(const std::filesystem::path& worker_executable,
+                          Policy policy = Policy::priority,
+                          std::chrono::milliseconds demo_delay = {});
+
+    void step(std::chrono::milliseconds timeout, const Source& source,
+              const OnResult& on_result, const OnExit& on_exit);
+
+    Scheduler& scheduler() { return scheduler_; }
+    std::vector<WorkerState> workers() const { return pool_.snapshot(); }
+    bool terminate_worker(pid_t pid) { return pool_.terminate_worker(pid); }
+    pid_t spawn_worker() { return pool_.spawn_worker(); }
+    std::size_t target_count() const { return pool_.target_count(); }
+
+private:
+    Scheduler scheduler_;
+    WorkerPool pool_;
+};
+
+} // namespace pv
