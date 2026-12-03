@@ -81,7 +81,7 @@ class DevHandler(SimpleHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    server = ThreadingHTTPServer(("0.0.0.0", 5500), DevHandler)
+    server = ThreadingHTTPServer(("127.0.0.1", 5500), DevHandler)
     print("Web: http://127.0.0.1:5500")
     print("API proxy: http://127.0.0.1:8080")
     try:

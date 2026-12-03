@@ -2,7 +2,7 @@
 (() => {
     const $ = id => document.getElementById(id);
 
-    let polling = false;
+    let refreshInProgress = false;
     let timer = null;
 
     function showView(role) {
@@ -31,11 +31,18 @@
     }
 
     async function refreshCurrent() {
-        if (PVApi.session.role === "admin" &&
-            !$("admin-view").hidden) {
-            await AdminUI.refresh();
-        } else if (!$("user-view").hidden) {
-            await UserUI.refresh();
+        if (refreshInProgress) return;
+
+        refreshInProgress = true;
+        try {
+            if (PVApi.session.role === "admin" &&
+                !$("admin-view").hidden) {
+                await AdminUI.refresh();
+            } else if (!$("user-view").hidden) {
+                await UserUI.refresh();
+            }
+        } finally {
+            refreshInProgress = false;
         }
     }
 

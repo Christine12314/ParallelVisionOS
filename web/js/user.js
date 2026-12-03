@@ -2,6 +2,10 @@
 (() => {
     const $ = id => document.getElementById(id);
     let selectedJobId = null;
+    let refreshInProgress = false;
+    let detailInProgress = false;
+    let historyRefreshInProgress = false;
+    let lastHistoryRefresh = 0;
 
     function escapeHTML(value) {
         return String(value ?? "").replace(/[&<>"']/g, ch => ({
@@ -18,6 +22,9 @@
     }
 
     async function refresh() {
+        if (refreshInProgress) return;
+
+        refreshInProgress = true;
         try {
             const data = await PVApi.request("/api/jobs");
             const jobs = data.jobs || [];
@@ -44,16 +51,21 @@
             }
         } catch (error) {
             message("upload-message", `作业查询失败：${error.message}`);
+        } finally {
+            refreshInProgress = false;
         }
     }
 
     async function loadDetail(jobId) {
         selectedJobId = jobId;
+        if (detailInProgress) return;
 
+        detailInProgress = true;
         try {
             const job = await PVApi.request(
                 `/api/jobs/${encodeURIComponent(jobId)}`
             );
+            if (jobId !== selectedJobId) return;
 
             const total = job.tile_count || 0;
             const done = job.committed_tiles || 0;
@@ -67,12 +79,29 @@
                 `${done}/${total} (${percent.toFixed(1)}%)`;
 
             drawTiles(job.tiles || []);
+            if (Date.now() - lastHistoryRefresh >= 2000)
+                refreshHistory(jobId, job.tiles || []);
 
+            $("download-btn").disabled = done !== total || total === 0;
+        } catch (error) {
+            message("download-message", `详情获取失败：${error.message}`);
+        } finally {
+            detailInProgress = false;
+        }
+    }
+
+    async function refreshHistory(jobId, tiles) {
+        if (historyRefreshInProgress ||
+            Date.now() - lastHistoryRefresh < 2000) return;
+
+        historyRefreshInProgress = true;
+        lastHistoryRefresh = Date.now();
+        try {
             const histories = await Promise.all(
-                (job.tiles || []).map(async tile => {
+                tiles.map(async tile => {
                     try {
                         const result = await PVApi.request(
-                            `/api/jobs/${jobId}/tiles/${tile.tile_id}/history`
+                            `/api/jobs/${encodeURIComponent(jobId)}/tiles/${encodeURIComponent(tile.tile_id)}/history`
                         );
 
                         return {
@@ -85,6 +114,7 @@
                 })
             );
 
+            if (jobId !== selectedJobId) return;
             $("user-history").innerHTML = histories.map(item => `
                 <div class="history-item">
                     <strong>图块 ${escapeHTML(item.tileId)}</strong>
@@ -97,10 +127,8 @@
                     `).join("") || "<div>暂无执行记录</div>"}
                 </div>
             `).join("");
-
-            $("download-btn").disabled = done !== total || total === 0;
-        } catch (error) {
-            message("download-message", `详情获取失败：${error.message}`);
+        } finally {
+            historyRefreshInProgress = false;
         }
     }
 
