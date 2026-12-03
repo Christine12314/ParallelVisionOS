@@ -1,4 +1,9 @@
-add_library(pv_scheduler STATIC ../scheduler/scheduler.cpp dispatch_loop.cpp sessions.cpp)
+add_library(pv_scheduler STATIC
+    ../scheduler/scheduler.cpp
+    dispatch_loop.cpp
+    sessions.cpp
+    ../recovery/recovery_controller.cpp
+)
 target_link_libraries(pv_scheduler PUBLIC pv_worker)
 target_compile_options(pv_scheduler PRIVATE -Wall -Wextra -Wpedantic)
 
@@ -10,6 +15,16 @@ if(BUILD_TESTING)
   target_link_libraries(pv_scheduler_tests PRIVATE pv_scheduler)
   add_test(NAME a_scheduler COMMAND pv_scheduler_tests $<TARGET_FILE:pv_worker_process>)
   set_tests_properties(a_scheduler PROPERTIES TIMEOUT 20)
+  add_executable(pv_recovery_tests ../../tests/recovery_controller_tests.cpp)
+  target_link_libraries(pv_recovery_tests PRIVATE pv_scheduler)
+  target_compile_options(pv_recovery_tests PRIVATE -Wall -Wextra -Wpedantic)
+
+  add_test(
+      NAME d_recovery
+      COMMAND pv_recovery_tests $<TARGET_FILE:pv_worker_process>
+  )
+
+  set_tests_properties(d_recovery PROPERTIES TIMEOUT 20)
 endif()
 
 option(PV_BUILD_HTTP_AUTH "Build the A HTTP server" OFF)
