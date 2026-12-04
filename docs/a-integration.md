@@ -2,6 +2,8 @@
 
 正式服务端以 A 的单一调度事件循环为中心。A 管理会话、作业归属、派发和 HTTP 状态，B 提供四进程池与图像处理，C 提供 `JobStorage` 和镜像持久化，D 提供 `RecoveryController` 和网页。启动方法见 [A 第一周进度](a-progress.md)。
 
+基础验收默认使用严格 Priority。可在启动前设置 `PV_SCHEDULE_POLICY=fcfs` 或 `PV_SCHEDULE_POLICY=sjf` 运行扩展策略；该选项在服务启动时读取，不需要变更组员接口或 HTTP 请求。正式服务的并发上传、两种 Worker 终止路径和扩展策略验证见 [补充验收](a-progress.md#第一周补充验收)。
+
 ## 作业状态与存储
 
 1. HTTP 验证身份、图像和参数，将上传命令交给调度线程。账号归属来自服务端会话。

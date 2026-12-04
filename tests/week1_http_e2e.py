@@ -1,5 +1,7 @@
 """Verify the deployed HTTP server, on-disk job storage and worker recovery."""
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -7,13 +9,15 @@ import socket
 import subprocess
 import sys
 import tempfile
+from threading import Barrier
 import time
 import urllib.error
 import urllib.request
 
 server, worker, demo, mkfs = sys.argv[1:]
 env = dict(os.environ, PV_USER1_PASSWORD="test-one", PV_USER2_PASSWORD="test-two",
-           PV_ADMIN_PASSWORD="test-admin", PV_WORKER_DELAY_MS="450")
+           PV_ADMIN_PASSWORD="test-admin")
+env.pop("PV_SCHEDULE_POLICY", None)
 
 
 def eventually(operation, timeout=15):
@@ -27,11 +31,12 @@ def eventually(operation, timeout=15):
 
 
 @contextlib.contextmanager
-def service(disk):
+def service(disk, **settings):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    with subprocess.Popen([server, worker, str(disk), str(port)], env=env) as process:
+    with subprocess.Popen([server, worker, str(disk), str(port)],
+                          env=dict(env, PV_WORKER_DELAY_MS="750") | settings) as process:
         def request(path, status=200, token=None, data=None, content_type="application/json", raw=False):
             headers = {"Content-Type": content_type}
             if token:
@@ -56,7 +61,7 @@ def service(disk):
 
         try:
             eventually(listening)
-            yield request
+            yield request, process.pid
         finally:
             if process.poll() is None:
                 process.terminate()
@@ -82,6 +87,21 @@ def upload(request, token, image, operation, priority, status=201):
     return request("/api/jobs", status, token, body, f"multipart/form-data; boundary={boundary}")
 
 
+def check_recovery(request, admin, target, reason):
+    assignment = target["assignment"]
+    job, tile = assignment["job_id"], assignment["tile_id"]
+    attempts = request(f"/api/jobs/{job}/tiles/{tile}/history", token=admin)["attempts"]
+    assert [a["outcome"] for a in attempts] == [reason, "committed"], attempts
+    assert [int(a["attempt_id"]) for a in attempts] == [1, 2]
+    assert attempts[0]["pid"] == target["pid"] != attempts[1]["pid"]
+    state = request("/api/admin/state", token=admin)
+    assert len({w["pid"] for w in state["workers"]}) == 4
+    assert target["pid"] not in [w["pid"] for w in state["workers"]]
+    event = next(e for e in state["events"] if e["type"] == "worker_exit_requeued"
+                 and e["pid"] == target["pid"])
+    return {"event": event, "attempts": attempts, "pool_pids": [w["pid"] for w in state["workers"]]}
+
+
 with tempfile.TemporaryDirectory(prefix="pv-week1-") as directory:
     path = Path(directory)
     disk = path / "disk.img"
@@ -97,14 +117,25 @@ with tempfile.TemporaryDirectory(prefix="pv-week1-") as directory:
         subprocess.run([demo, str(source), operation, str(output), "--serial"], check=True)
         references[operation] = output.read_bytes()
 
-    with service(disk) as request:
+    with service(disk) as (request, _):
         one = login(request, "user1", "test-one")
         two = login(request, "user2", "test-two")
         admin = login(request, "admin", "test-admin")
-        first = upload(request, one, image, "blur", "normal")["job_id"]
+        start = Barrier(2, timeout=5)
+
+        def client(token, operation, priority):
+            start.wait()
+            submitted = upload(request, token, image, operation, priority)["job_id"]
+            assert request(f"/api/jobs/{submitted}", token=token)["job_id"] == submitted
+            return submitted
+
+        with ThreadPoolExecutor(max_workers=2) as clients:
+            normal = clients.submit(client, one, "blur", "normal")
+            high = clients.submit(client, two, "gray", "high")
+            first, second = normal.result(), high.result()
+        assert first != second
         first_path = f"/api/jobs/{first}"
         request(first_path + "/download", 409, one)
-        second = upload(request, two, image, "gray", "high")["job_id"]
         second_path = f"/api/jobs/{second}"
         request(first_path, 404, two)
         request(second_path + "/download", 404, one)
@@ -120,30 +151,68 @@ with tempfile.TemporaryDirectory(prefix="pv-week1-") as directory:
         terminated = f'/api/admin/workers/{target["pid"]}/terminate'
         request(terminated, 403, one, b"")
         request(terminated, 202, admin, b"")
-        assignment = target["assignment"]
-        history_path = f'/api/jobs/{assignment["job_id"]}/tiles/{assignment["tile_id"]}/history'
-
         for token, job_path, operation in ((one, first_path, "blur"), (two, second_path, "gray")):
             eventually(lambda: request(job_path, token=token)["result_ready"])
             assert request(job_path + "/download", token=token, raw=True) == references[operation]
             assert request(job_path + "/tiles/1/pixels", token=token, raw=True).startswith(b"\x89PNG\r\n\x1a\n")
         request(first_path + "/tiles/1/pixels", 404, two)
-        attempts = request(history_path, token=admin)["attempts"]
-        assert [a["outcome"] for a in attempts] == ["terminated", "committed"], attempts
-        assert [int(a["attempt_id"]) for a in attempts] == [1, 2]
-        state = request("/api/admin/state", token=admin)
-        assert len(state["workers"]) == 4
-        assert target["pid"] not in [w["pid"] for w in state["workers"]]
-        assert any(e["type"] == "worker_exit_requeued" for e in state["events"])
+        check_recovery(request, admin, target, "terminated")
+        print("concurrent_uploads:", json.dumps({"job_ids": [first, second],
+              "distinct_accounts": True, "isolated_results_match_serial": True}))
 
-    with service(disk) as request:
+    with service(disk) as (request, server_pid):
         one = login(request, "user1", "test-one")
+        admin = login(request, "admin", "test-admin")
         assert request(first_path, token=one)["result_ready"]
         assert request(first_path + "/download", token=one, raw=True) == references["blur"]
 
+        job = upload(request, one, image, "blur", "normal")["job_id"]
+        job_path = f"/api/jobs/{job}"
+
+        def active_with_commits():
+            state = request("/api/admin/state", token=admin)
+            detail = next(item for item in state["jobs"] if item["job_id"] == job)
+            committed = [t["tile_id"] for t in detail["tiles"] if t["state"] == "committed"]
+            active = [w for w in state["workers"] if w["assignment"]
+                      and w["assignment"]["job_id"] == job and not w["stopping"]]
+            return (active[0], committed) if active and committed else None
+
+        target, committed = eventually(active_with_commits)
+        victim = target["pid"]
+        status = Path(f"/proc/{victim}/status").read_text()
+        assert f"PPid:\t{server_pid}\n" in status, status
+        subprocess.run(["kill", "-KILL", str(victim)], check=True)
+        detail = eventually(lambda: item if (item := request(job_path, token=one))["result_ready"] else None)
+        assert detail["committed_tiles"] == detail["tile_count"]
+        for tile in committed:
+            history = request(f"{job_path}/tiles/{tile}/history", token=one)["attempts"]
+            assert [a["outcome"] for a in history] == ["committed"], history
+        result = request(job_path + "/download", token=one, raw=True)
+        assert result == references["blur"]
+        evidence = check_recovery(request, admin, target, "process_exit")
+        print("terminal_recovery:", json.dumps(dict(evidence, retained_tiles=committed,
+              final_sha256=hashlib.sha256(result).hexdigest())))
+
+    for policy, take_short in (("fcfs", False), ("sjf", True)):
+        mode_disk = path / f"{policy}.img"
+        subprocess.run([mkfs, str(mode_disk), "16", "256"], check=True)
+        with service(mode_disk, PV_SCHEDULE_POLICY=policy, PV_WORKER_DELAY_MS="1800") as (request, _):
+            one = login(request, "user1", "test-one")
+            admin = login(request, "admin", "test-admin")
+            long = upload(request, one, image, "blur", "normal")["job_id"]
+            eventually(lambda: len([w for w in request("/api/admin/state", token=admin)["workers"]
+                                    if w["assignment"]]) == 4)
+            short = upload(request, one, b"P6\n1 1\n255\n\x01\x02\x03", "gray", "high")["job_id"]
+            queue = request("/api/admin/state", token=admin)["queue"]
+            assert {entry["job_id"] for entry in queue} == {long, short}, queue
+            assert queue[0]["job_id"] == (short if take_short else long), queue
+            for job in (long, short):
+                eventually(lambda: request(f"/api/jobs/{job}", token=one)["result_ready"])
+            print(f"server_policy: {policy} queue_head={queue[0]['job_id']} long={long} short={short}")
+
     small = path / "small.img"
     subprocess.run([mkfs, str(small), "1", "64"], check=True)
-    with service(small) as request:
+    with service(small) as (request, _):
         one = login(request, "user1", "test-one")
         upload(request, one, image, "blur", "normal", 507)
         assert request("/api/jobs", token=one)["jobs"] == []
