@@ -4,6 +4,10 @@
 服务端链接库，并在部署时提供独立的 `pv_worker_process` 绝对路径。Linux glibc 2.34+
 用于启动时关闭子进程的多余描述符，Ubuntu 24.04 满足此要求。Worker 继承标准输入输出和 IPC fd 3。
 
+本次交接以已整合 A/C/D 的 `feat/a-week1@6c1ebfe` 为基线。B 第二周增加实验入口、
+日志和用例，现有 Worker API、IPC 帧、备份格式保持兼容。基线已接通上传、持久化与下载，
+并提供带作业授权的图块 PNG 接口 `GET /api/jobs/{job_id}/tiles/{tile_id}/pixels`。
+
 ## A 调度与 Worker 池
 
 由服务端的单一调度事件循环持有 `WorkerPool`。HTTP 线程将终止、提交等请求投递给这个循环。
@@ -19,6 +23,12 @@
 | `poll_once(timeout)` | 调度循环周期调用，例如 20ms。先把 results 交给 D，再把 exits 交给 D。处理完一批后再派发。 |
 | `enable_dynamic(policy)`、`sample_load(ready_count)` | 可选扩展。在按优先级派发后传入两条就绪队列剩余图块总数，按同一时钟采样。 |
 
+正式 `DispatchLoop` 当前固定四进程。若验收动态模式，由 A 在现有单线程循环内加开关，
+启动时调用 `enable_dynamic`，每轮结果、退出处理及派发后，
+用 `sample_load(scheduler.ready_count(), Clock::now())` 提交剩余队列深度。默认采样周期 250ms，
+连续 3 个采样达到条件后调整，冷却 1000ms，缩容仅终止空闲 Worker。已配置的显式上限需在 4～8。
+过载判定需要 Worker 均已就绪且忙碌，并且仍有排队任务。前端显示 Worker 实际状态时，可另外展示目标容量。
+
 高优先级优先、同级 FIFO、按图块非抢占、重派时保留原优先级由 A 实现。A 管理唯一的作业和任务状态。
 同一 tile 的 attempt ID 必须递增。三种 ID 均为非零 `uint64_t`。如 A 对外使用字符串 ID，内部须维护稳定映射。
 内部图块编号建议是 `split_image` 返回顺序的 1-based 下标，坐标以左上角为原点，按行从左往右。
@@ -31,9 +41,10 @@
 每边不超过 16384，解码后像素不超过 32 Mi。服务端在接受上传前还应设置请求体上限并配置 OpenCV 解码上限，例如在
 启动前将 `OPENCV_IO_MAX_IMAGE_PIXELS` 设为 `33554432`。解码失败、文件系统空间不足都应由服务端返回可诊断的错误。
 
-建议持久化布局沿用计划的 `/jobs/<job_id>/input.png`、`manifest.json`、`tiles/<tile_id>.bin`、`result.png`。
-如果允许 JPEG 等输入，写入前转为无损 PNG 或在 manifest 记真实原文件名和类型。Manifest 至少包含原图宽高、
-操作、版本、图块编号及矩形。存储记录由 C/D 约定，可包含 job/tile/attempt ID、核心宽高、通道数、有效字节长度及校验和。
+现有 C 使用 `/jobs/<job_id>/input.bin` 原样保存编码数据，并记录 manifest 中的 `input_encoding`
+与 SHA-256。其他文件为 `manifest.json`、`tiles/<tile_id>.bin` 和 `result.png`。
+通过 `JobStorage::create_job/read_source/store_tile/read_tile/finalize/read_result` 接入，
+存储记录由 C 验证 ID、坐标和摘要。Manifest 至少包含原图宽高、操作、版本、图块编号及矩形。
 像素无填充，逐行存放，灰度 1 通道，其余 BGR 3 通道。IPC 帧为 B 的传输细节，磁盘格式独立演进。
 
 当每个图块均经 D 验证且经 C 原子提交后，以 manifest 顺序读取已提交图块，用
@@ -69,8 +80,12 @@ C 负责停服前同步且关闭镜像，备份与恢复期间不得有进程打
   若进程数低于 `target_count()`，由 D 调用 `spawn_worker()` 补足。主动缩容不补进程。若重启失败带
   退避地重试，并保留错误状态。建议限制每块的最大失败次数，避免坏任务无限耗尽 Worker。
 - D 的历史以 A 记录的 dispatch 时间、完成或退出时间、pid、attempt 和结果为准。只有 C 已提交的像素可画入完成区。
-  服务端异常退出后续跑和生产环境自动多轮注入控制属于集成验证范围。B 的本地注入使用登记 PID 和固定种子，
-  由管理员接口接入时应在同一个事件循环上选目标与终止。
+  集成基线通过授权的 PNG 接口提供预览，前端统一按后端提交状态刷新。
+- 若将自动注入接入正式服务，应由 A/D 的管理员入口投递到同一事件循环，在当前快照中选择带 assignment
+  且尚未停止的 Worker，再调用 `terminate_worker(pid)`。B 的实验入口已提供固定随机种子、次数及节流间隔，
+  它仅操作自身 Worker，正式服务器可复用这套选取约束。恢复动作由 D 的控制器处理。
+- 崩溃一致性日志重放、服务进程异常退出后的未完作业续跑属于 A/C/D 的第二周联调范围。
+  B 可继续按原接口提供图块计算与退出事件，队列和尝试编号应由 A/D 从持久状态重建。
 
 ## 联调顺序
 

@@ -9,6 +9,7 @@ on:
       - 'include/parallelvision/**'
       - 'tests/**'
       - 'scripts/disk_backup.py'
+      - 'scripts/benchmark_worker.py'
       - '.github/workflows/worker.yml'
   workflow_dispatch:
 
