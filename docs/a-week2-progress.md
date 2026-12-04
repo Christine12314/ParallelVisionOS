@@ -12,10 +12,26 @@ ctest --test-dir build-ab --output-on-failure -j1
 ctest --test-dir build-ab -R '^week1_http_e2e$' -V
 ```
 
-本次验证确认提升顺序和服务可运行；它不构成高优先级持续到达条件下的等待时间统计。完整 Priority/Aging 对比和量化实验仍待执行。
+## Priority 与 Aging 的受控队列实验
+
+[实验脚本](../scripts/a_schedule_http_benchmark.py) 从真实 HTTP 上传四个作业，经过 C 的镜像存储、B 的四进程池、D 的结果提交和 A 的调度状态；每轮使用新镜像，按同一顺序提交高优先级、普通、高优先级、高优先级作业。四个 Worker、固定图像尺寸和像素、300 ms Aging 阈值、每图块 150 ms 演示延迟；Priority 与 Aging 各运行三轮。脚本逐图块检查仅有一次有效提交，从服务端 attempt 时间记录计算首次派发等待、作业周转和最大图块等待。[原始 CSV](evidence/a-week2-http-aging.csv) 共 24 行。
+
+| 指标 | Priority | Aging |
+| --- | ---: | ---: |
+| 普通作业首次等待中位数 | 2190 ms | 327 ms |
+| 普通作业周转中位数 | 2526 ms | 646 ms |
+| 高优先级作业平均首次等待 | 535.7 ms | 597.0 ms |
+
+普通作业在 Aging 下提前获得 Worker，高优先级等待有所增加，符合该队列规则的取舍。该实验使用演示延迟来稳定制造积压，策略顺序固定，样本为每策略三轮；结果只证明此负载下的行为。正式零演示延迟性能实验以及持续高优先级到达的饥饿边界分析仍需另做。复现：
+
+```bash
+python3 scripts/a_schedule_http_benchmark.py \
+  build-ab/src/server/pv_server build-ab/src/worker/pv_worker_process \
+  build-ab/mkfs docs/evidence/a-week2-http-aging.csv
+```
 
 ## 下一步接口边界
 
 A 的恢复队列需要在服务重启时从 C 的持久状态判定每个图块是已有效提交、未提交还是提交中断，并只重派缺失图块。D 的 Attempt ID 与历史需要明确跨进程重启后的恢复规则，避免旧 Worker 结果被接受或历史重复。C 的任意崩溃点一致性与 D 的服务端异常续跑属于第二周联合验收；在这些契约和测试完成前，当前正式服务仍把未完成作业显示为 `interrupted`，不宣称自动续跑已完成。
 
-后续 A 项目还包括恢复 API、完整调度实验、主分支集成和压力测试。
+后续 A 项目还包括恢复 API、零延迟性能实验、主分支集成和压力测试。
