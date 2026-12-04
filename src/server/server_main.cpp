@@ -294,10 +294,12 @@ Policy configured_policy(const char* value) {
     if (name == "priority") return Policy::priority;
     if (name == "fcfs") return Policy::fcfs;
     if (name == "sjf") return Policy::sjf;
-    throw std::invalid_argument("PV_SCHEDULE_POLICY must be priority, fcfs, or sjf");
+    if (name == "aging") return Policy::aging;
+    throw std::invalid_argument("PV_SCHEDULE_POLICY must be priority, fcfs, sjf, or aging");
 }
 
-int serve(const std::filesystem::path& worker, const std::string& disk, int port, int delay, Policy policy) {
+int serve(const std::filesystem::path& worker, const std::string& disk, int port, int delay,
+          Policy policy, int aging_after_ms) {
     if (setenv("OPENCV_IO_MAX_IMAGE_PIXELS", "33554432", 1) != 0)
         throw std::runtime_error("could not set image pixel limit");
     Sessions sessions(password("PV_USER1_PASSWORD"), password("PV_USER2_PASSWORD"),
@@ -305,7 +307,8 @@ int serve(const std::filesystem::path& worker, const std::string& disk, int port
     for (const auto* key : {"PV_USER1_PASSWORD", "PV_USER2_PASSWORD", "PV_ADMIN_PASSWORD"})
         unsetenv(key);
     oslab::fs::FileSystem fs(disk);
-    DispatchLoop loop(worker, policy, std::chrono::milliseconds(delay));
+    DispatchLoop loop(worker, policy, std::chrono::milliseconds(delay),
+                      std::chrono::milliseconds(aging_after_ms));
     JobService jobs(loop, fs);
     CommandQueue commands;
     auto snapshot = jobs.snapshot();
@@ -385,9 +388,11 @@ int main(int argc, char** argv) {
         std::signal(SIGINT, stop_requested);
         std::signal(SIGTERM, stop_requested);
         const auto* delay = std::getenv("PV_WORKER_DELAY_MS");
+        const auto* aging = std::getenv("PV_AGING_AFTER_MS");
         return serve(argv[1], argv[2], argc == 4 ? bounded_number(argv[3], 1, 65535, "port") : 8080,
                      delay ? bounded_number(delay, 0, 30000, "worker delay") : 0,
-                     configured_policy(std::getenv("PV_SCHEDULE_POLICY")));
+                     configured_policy(std::getenv("PV_SCHEDULE_POLICY")),
+                     aging ? bounded_number(aging, 1, 300000, "aging threshold") : 2000);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

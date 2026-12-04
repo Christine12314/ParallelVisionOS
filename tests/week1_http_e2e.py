@@ -210,6 +210,33 @@ with tempfile.TemporaryDirectory(prefix="pv-week1-") as directory:
                 eventually(lambda: request(f"/api/jobs/{job}", token=one)["result_ready"])
             print(f"server_policy: {policy} queue_head={queue[0]['job_id']} long={long} short={short}")
 
+    aging_disk = path / "aging.img"
+    subprocess.run([mkfs, str(aging_disk), "16", "256"], check=True)
+    with service(aging_disk, PV_SCHEDULE_POLICY="aging", PV_AGING_AFTER_MS="100",
+                 PV_WORKER_DELAY_MS="900") as (request, _):
+        one = login(request, "user1", "test-one")
+        admin = login(request, "admin", "test-admin")
+        normal = upload(request, one, image, "blur", "normal")["job_id"]
+
+        def occupied():
+            state = request("/api/admin/state", token=admin)
+            running = [w for w in state["workers"] if w["assignment"]]
+            return state if len(running) == 4 and len(state["queue"]) >= 2 else None
+
+        eventually(occupied)
+        time.sleep(0.15)
+        high = upload(request, one, b"P6\n1 1\n255\n\x01\x02\x03", "gray", "high")["job_id"]
+        def high_is_queued():
+            queue = request("/api/admin/state", token=admin)["queue"]
+            return queue if any(item["job_id"] == high for item in queue) else None
+
+        queue = eventually(high_is_queued)
+        assert queue[0]["job_id"] == normal, queue
+        for job in (normal, high):
+            eventually(lambda: request(f"/api/jobs/{job}", token=one)["result_ready"])
+        print(f"server_policy: aging old_normal={normal} later_high={high} "
+              f"aged_queue_head={queue[0]['job_id']}")
+
     small = path / "small.img"
     subprocess.run([mkfs, str(small), "1", "64"], check=True)
     with service(small) as (request, _):

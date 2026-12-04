@@ -4,6 +4,7 @@
 
 - [开发进度、构建和调度实验](docs/a-progress.md)
 - [服务端与调度交接说明](docs/a-integration.md)
+- [A 第二周进度与恢复接口边界](docs/a-week2-progress.md)
 
 
 B 部分提供 Linux/C++17 多进程图像处理、串行参考、可重复的 Worker 故障演示及离线磁盘镜像备份。

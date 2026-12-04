@@ -16,7 +16,8 @@ public:
 
     explicit DispatchLoop(const std::filesystem::path& worker_executable,
                           Policy policy = Policy::priority,
-                          std::chrono::milliseconds demo_delay = {});
+                          std::chrono::milliseconds demo_delay = {},
+                          std::chrono::milliseconds aging_after = std::chrono::seconds(2));
 
     void step(std::chrono::milliseconds timeout, const Source& source,
               const OnResult& on_result, const OnExit& on_exit, const SourceError& on_source_error = {});

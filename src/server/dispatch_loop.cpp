@@ -6,8 +6,9 @@
 namespace pv {
 
 DispatchLoop::DispatchLoop(const std::filesystem::path& worker_executable, Policy policy,
-                           std::chrono::milliseconds demo_delay)
-    : scheduler_(policy), pool_(worker_executable, 4, demo_delay) {
+                           std::chrono::milliseconds demo_delay,
+                           std::chrono::milliseconds aging_after)
+    : scheduler_(policy, aging_after), pool_(worker_executable, 4, demo_delay) {
     const auto deadline = Clock::now() + std::chrono::seconds(5);
     while (Clock::now() < deadline) {
         const auto states = pool_.snapshot();
