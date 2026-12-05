@@ -37,6 +37,11 @@ struct ScheduledJob {
     std::string failure;
 };
 
+struct RecoveredTile {
+    bool committed;
+    std::uint64_t last_attempt;
+};
+
 // All methods are called by the owning event loop.
 class Scheduler {
 public:
@@ -47,6 +52,10 @@ public:
     void restore_job(std::uint64_t job, Priority priority, Operation operation,
                      const std::vector<TileRect>& rects, const std::vector<bool>& committed,
                      std::string failure, Clock::time_point now);
+    // Call only with verified recovery data. Missing tiles enter the original priority queue.
+    void resume_job(std::uint64_t job, Priority priority, Operation operation,
+                    const std::vector<TileRect>& rects, const std::vector<RecoveredTile>& recovered,
+                    Clock::time_point now);
     std::optional<Attempt> next(Clock::time_point now) const;
     void dispatched(Attempt id, pid_t pid, Clock::time_point selected, Clock::time_point now);
     bool begin_commit(const TileResult& result);
@@ -67,6 +76,7 @@ private:
     };
 
     ScheduledTile* find(Attempt id);
+    void insert_ready_job(std::uint64_t id, ScheduledJob job, Clock::time_point now);
     void enqueue(std::uint64_t job, std::uint64_t tile, Clock::time_point now);
     bool before(const Ready& left, const Ready& right, Clock::time_point now) const;
     const Ready* front(Clock::time_point now) const;

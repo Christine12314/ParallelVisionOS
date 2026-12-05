@@ -16,25 +16,48 @@ Scheduler::Scheduler(Policy policy, std::chrono::milliseconds aging_after)
 
 void Scheduler::submit(std::uint64_t job, Priority priority, Operation operation,
                        int width, int height, Clock::time_point now) {
-    if (!job || jobs_.count(job))
-        throw std::invalid_argument("invalid or duplicate job ID");
     result_channels(operation); // Validate before publishing the job.
     ScheduledJob state{priority, operation, now, 0, {}, {}};
     for (auto rect : split_image(width, height))
         state.tiles.push_back({rect, TileState::ready, 0, {}});
-    const auto count = state.tiles.size();
-    jobs_.emplace(job, std::move(state));
-    auto& queue = priority == Priority::high ? high_ : normal_;
+    insert_ready_job(job, std::move(state), now);
+}
+
+void Scheduler::insert_ready_job(std::uint64_t id, ScheduledJob job, Clock::time_point now) {
+    if (!id || jobs_.count(id))
+        throw std::invalid_argument("invalid or duplicate job ID");
+    auto& queue = job.priority == Priority::high ? high_ : normal_;
     const auto original_size = queue.size();
+    const auto& tiles = jobs_.emplace(id, std::move(job)).first->second.tiles;
     try {
-        for (std::size_t i = 1; i <= count; ++i)
-            enqueue(job, i, now);
+        for (std::size_t i = 0; i < tiles.size(); ++i)
+            if (tiles[i].state == TileState::ready)
+                enqueue(id, i + 1, now);
     } catch (...) {
         while (queue.size() > original_size)
             queue.pop_back();
-        jobs_.erase(job);
+        jobs_.erase(id);
         throw;
     }
+}
+
+void Scheduler::resume_job(std::uint64_t id, Priority priority, Operation operation,
+                           const std::vector<TileRect>& rects,
+                           const std::vector<RecoveredTile>& recovered, Clock::time_point now) {
+    if (rects.empty() || rects.size() != recovered.size())
+        throw std::invalid_argument("stored tile state does not match manifest");
+    result_channels(operation);
+    ScheduledJob job{priority, operation, now, 0, {}, {}};
+    job.tiles.reserve(rects.size());
+    for (std::size_t i = 0; i < rects.size(); ++i) {
+        const auto [committed, last_attempt] = recovered[i];
+        if (!committed && last_attempt == std::numeric_limits<std::uint64_t>::max())
+            throw std::overflow_error("tile attempt IDs exhausted");
+        job.tiles.push_back({rects[i], committed ? TileState::committed : TileState::ready,
+                             last_attempt, {}});
+        job.committed += committed;
+    }
+    insert_ready_job(id, std::move(job), now);
 }
 
 void Scheduler::restore_job(std::uint64_t id, Priority priority, Operation operation,

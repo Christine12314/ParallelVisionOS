@@ -44,6 +44,47 @@ void check_sessions() {
     check(administrator && administrator->can_access("user2"), "administrator scope failed");
 }
 
+void check_aging_under_continuous_high_arrivals() {
+    const Clock::time_point start{};
+    for (const auto policy : {Policy::priority, Policy::aging}) {
+        Scheduler scheduler(policy, 10ms);
+        scheduler.submit(1, Priority::normal, Operation::gray, 1, 1, start);
+        for (std::uint64_t round = 1; round <= 10; ++round) {
+            const auto now = start + std::chrono::milliseconds(round);
+            const auto high = round + 1;
+            scheduler.submit(high, Priority::high, Operation::gray, 1, 1, now);
+            const auto next = scheduler.next(now);
+            const auto expected = policy == Policy::aging && round == 10 ? 1 : high;
+            check(next && next->job_id == expected, "unexpected order under continuous high arrivals");
+            scheduler.dispatched(*next, 42, now, now);
+            check(scheduler.begin_commit({*next, 42, {1, 1, 1, Bytes{42}}}) &&
+                  scheduler.committed(*next, now), "running tile did not complete");
+        }
+    }
+}
+
+void check_resume_queue() {
+    Scheduler scheduler;
+    const auto now = Clock::now();
+    const auto rects = split_image(513, 1);
+    scheduler.submit(1, Priority::normal, Operation::gray, 1, 1, now);
+    scheduler.resume_job(2, Priority::high, Operation::gray, rects,
+                         {{true, 4}, {false, 7}, {false, 0}}, now);
+    const auto& job = scheduler.jobs().at(2);
+    check(job.committed == 1 && job.tiles[0].state == TileState::committed,
+          "recovery lost the committed tile");
+    const auto queue = scheduler.ready_order(now);
+    check(queue == std::vector<Attempt>{{2, 2, 8}, {2, 3, 1}, {1, 1, 1}},
+          "recovery did not preserve priority, tile order or attempt floors");
+    scheduler.dispatched(queue.front(), 42, now, now);
+    const Image pixels{rects[1].width, rects[1].height, 1,
+                       Bytes(static_cast<std::size_t>(rects[1].width), 42)};
+    check(!scheduler.begin_commit({{2, 2, 7}, 42, pixels}),
+          "recovery accepted a stale attempt");
+    check(scheduler.begin_commit({queue.front(), 42, pixels}) &&
+          scheduler.committed(queue.front(), now), "recovered tile could not commit");
+}
+
 void check_worker_pool(const char* executable) {
     DispatchLoop loop(executable, Policy::priority, 120ms);
     const Image image{513, 257, 3, Bytes(513 * 257 * 3, 31)};
@@ -111,6 +152,8 @@ int main(int argc, char** argv) {
     try {
         check(argc == 2, "worker executable argument required");
         check_policies();
+        check_aging_under_continuous_high_arrivals();
+        check_resume_queue();
         check_sessions();
         check_worker_pool(argv[1]);
         std::cout << "A scheduler and real Worker pool verified\n";
