@@ -16,6 +16,12 @@ struct Manifest {
     std::vector<TileRect> tiles; // IDs are 1-based, exactly as A/B
 };
 struct StoredTile { TileResult result; TileRect rect; };
+struct RecoveryJob {
+    Manifest manifest;
+    std::vector<Attempt> committed;
+    std::vector<std::uint64_t> missing;
+    bool result_ready;
+};
 enum class FailureAction { fix_request, wait_for_space, stop_storage };
 FailureAction failure_action(oslab::fs::ErrorCode code) noexcept;
 
@@ -37,6 +43,8 @@ public:
     // Requires all valid tiles; writes result.png before the result.json marker.
     Bytes finalize(std::uint64_t job_id);
     Bytes read_result(std::uint64_t job_id); // verifies result.json length/hash
+    // No manifest means an unpublished upload. Corruption and I/O errors propagate.
+    std::optional<RecoveryJob> inspect_recovery(std::uint64_t job_id);
     void discard_unsubmitted(std::uint64_t job_id); // never call for queued jobs
     static std::string job_path(std::uint64_t job_id);
     static std::string tile_path(std::uint64_t job_id, std::uint64_t tile_id);

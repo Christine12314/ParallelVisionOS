@@ -28,4 +28,13 @@ if(BUILD_TESTING)
   set_target_properties(fs_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
   add_test(NAME storage_acceptance COMMAND fs_tests)
   set_tests_properties(storage_acceptance PROPERTIES TIMEOUT 180)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+      add_test(NAME storage_crash_recovery COMMAND ${Python3_EXECUTABLE}
+        "${CMAKE_CURRENT_LIST_DIR}/../../tests/test_crash_recovery.py"
+        $<TARGET_FILE:mkfs> $<TARGET_FILE:fsctl>)
+      set_tests_properties(storage_crash_recovery PROPERTIES TIMEOUT 60)
+    endif()
+  endif()
 endif()

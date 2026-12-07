@@ -115,6 +115,11 @@ void record_validation() {
     Fixture f;FileSystem fs(f.image.string());JobStorage storage(fs);
     const auto source=source_image();
     const auto m=storage.create_job(1,"user1",Operation::invert,Priority::normal,encode_png(source));
+    const auto pending=storage.inspect_recovery(1);
+    check(pending && pending->committed.empty() && pending->missing.size()==6 && !pending->result_ready,
+          "unprocessed tiles must all be missing");
+    fs.mkdir("/jobs/2");
+    check(!storage.inspect_recovery(2), "unpublished job should not be resumed");
     check(m.input_path=="/jobs/1/input.bin","wrong original path");
     auto manifest_bytes=fs.read("/jobs/1/manifest.json");
     const auto json=nlohmann::json::parse(manifest_bytes);
@@ -141,8 +146,19 @@ void record_validation() {
     expect(ErrorCode::corrupt,[&]{storage.manifest(1);});
     fs.write_atomic("/jobs/1/manifest.json",manifest_bytes);
     const auto png=storage.finalize(1);auto wrong=png;wrong.back()^=1;
+    fs.remove("/jobs/1/result.json");
+    const auto incomplete=storage.inspect_recovery(1);
+    check(incomplete && incomplete->committed.size()==6 && incomplete->missing.empty() &&
+          !incomplete->result_ready, "PNG without completion marker must require finalization only");
+    expect(ErrorCode::not_found,[&]{storage.read_result(1);});
+    check(storage.finalize(1)==png && storage.read_result(1)==png,
+          "finalization did not republish the missing completion marker");
+    const auto completed=storage.inspect_recovery(1);
+    check(completed && completed->committed.size()==6 && completed->missing.empty() && completed->result_ready,
+          "recovery scan missed a completed job");
     fs.write_atomic("/jobs/1/result.png",wrong);
     expect(ErrorCode::corrupt,[&]{storage.read_result(1);});
+    expect(ErrorCode::corrupt,[&]{storage.inspect_recovery(1);});
     fs.write_atomic("/jobs/1/result.png",png);
     check(fs.check().ok(),"structure damaged during record validation");
     std::cout<<"manifest, 1-based IDs, same-size tile swaps, header/pixel hashes, duplicate protection: OK\n";
