@@ -5,6 +5,18 @@
 #include <array>
 #include <cstring>
 #include <exception>
+#include <cstdlib>
+#include <cerrno>
+#include <filesystem>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include <limits>
 #include <list>
 #include <map>
@@ -32,6 +44,14 @@ FsError::FsError(ErrorCode code, const std::string& message)
     : std::runtime_error(std::string(error_name(code)) + ": " + message), code_(code) {}
 
 namespace {
+void crash_checkpoint(const char* name) {
+#ifdef OSLAB_FS_TESTING
+    const auto* requested = std::getenv("PV_TEST_CRASH_AT");
+    if (requested && std::strcmp(requested, name)==0) std::_Exit(86);
+#else
+    (void)name;
+#endif
+}
 constexpr std::uint32_t bs = FileSystem::block_size;
 constexpr std::uint32_t inode_bytes = 128, dir_bytes = 256, direct_count = 12, fanout = bs / 4;
 using Block = std::array<std::uint8_t, bs>;
@@ -212,6 +232,7 @@ public:
 
 struct FileSystem::Impl {
     detail::Disk disk;
+    std::filesystem::path journal;
     Layout layout{};
     Bytes inode_map, data_map;
     LruCache cache;
@@ -219,10 +240,13 @@ struct FileSystem::Impl {
     std::mutex mutex;
 
     Impl(const std::string& path, MountOptions options)
-        : disk(path, false, options.read_only), cache(options.cache_blocks), read_only(options.read_only) {
+        : disk(path, false, options.read_only), journal(std::filesystem::canonical(std::filesystem::u8path(path))),
+          cache(options.cache_blocks), read_only(options.read_only) {
         if (disk.size() < bs) corrupt("truncated superblock");
         Block b{}; disk.read(0, b.data(), b.size());
         layout = decode_super(b, disk.size());
+        journal += ".undo";
+        recover();
         inode_map.resize(std::size_t(layout.ib_blocks) * bs);
         data_map.resize(std::size_t(layout.db_blocks) * bs);
         disk.read(std::uint64_t(layout.ib_start)*bs, inode_map.data(), inode_map.size());
@@ -231,6 +255,93 @@ struct FileSystem::Impl {
         for (std::uint32_t i = 0; i < layout.data_start; ++i)
             if (!bit(data_map, i)) corrupt("metadata blocks not reserved");
         if (load_node(0).type != NodeType::directory) corrupt("root is not a directory");
+    }
+    using Undo = std::map<std::uint64_t, Bytes>;
+    static std::string digest(const Bytes& bytes, std::size_t length) {
+        detail::Sha256 hash;
+        hash.update(bytes.data(), length);
+        return hash.finish();
+    }
+    void sync_journal_directory() {
+#ifndef _WIN32
+        const int fd = ::open(journal.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fd < 0) throw FsError(ErrorCode::io_error, "cannot open journal directory");
+        int result;
+        do { result = ::fsync(fd); } while (result < 0 && errno == EINTR);
+        ::close(fd);
+        if (result < 0) throw FsError(ErrorCode::io_error, "cannot sync journal directory");
+#endif
+    }
+    void publish_undo(const Undo& records) {
+        Bytes bytes(24);
+        std::memcpy(bytes.data(), "PVUNDO01", 8);
+        put64(bytes.data()+8, layout.capacity);
+        put64(bytes.data()+16, records.size());
+        for (const auto& [offset, data] : records) {
+            const auto at = bytes.size();
+            bytes.resize(at+16);
+            put64(bytes.data()+at, offset);
+            put64(bytes.data()+at+8, data.size());
+            bytes.insert(bytes.end(), data.begin(), data.end());
+        }
+        const auto hash = digest(bytes, bytes.size());
+        bytes.insert(bytes.end(), hash.begin(), hash.end());
+        auto staged = journal; staged += ".tmp";
+        std::filesystem::remove(staged);
+        {
+            detail::Disk log(staged.u8string(), true);
+            log.write(0, bytes.data(), bytes.size());
+            log.sync();
+        }
+#ifdef _WIN32
+        if (!MoveFileExW(staged.c_str(), journal.c_str(), MOVEFILE_WRITE_THROUGH))
+            throw FsError(ErrorCode::io_error, "cannot publish undo journal");
+#else
+        std::filesystem::rename(staged, journal);
+#endif
+        sync_journal_directory();
+    }
+    void clear_undo() {
+        if (!std::filesystem::remove(journal))
+            throw FsError(ErrorCode::io_error, "undo journal disappeared");
+        sync_journal_directory();
+    }
+    void recover() {
+        if (!std::filesystem::exists(journal)) return;
+        if (read_only) throw FsError(ErrorCode::busy, "pending undo: mount writable before inspection");
+        Undo records;
+        {
+            detail::Disk log(journal.u8string(), false, true);
+            const auto size = log.size();
+            if (size < 88 || size > 2*layout.capacity ||
+                size > std::numeric_limits<std::size_t>::max()) corrupt("invalid undo length");
+            Bytes bytes(static_cast<std::size_t>(size));
+            log.read(0, bytes.data(), bytes.size());
+            const auto end = bytes.size()-64;
+            if (std::memcmp(bytes.data(), "PVUNDO01", 8) || u64(bytes.data()+8)!=layout.capacity ||
+                digest(bytes,end)!=std::string(bytes.begin()+static_cast<std::ptrdiff_t>(end),bytes.end()))
+                corrupt("undo journal checksum or geometry mismatch");
+            auto count=u64(bytes.data()+16);
+            std::size_t pos=24;
+            std::uint64_t previous_end=bs;
+            while (count--) {
+                if (end-pos<16) corrupt("truncated undo entry");
+                const auto offset=u64(bytes.data()+pos), length=u64(bytes.data()+pos+8);
+                pos+=16;
+                if (offset<previous_end || offset>=layout.capacity || !length ||
+                    length>layout.capacity-offset || length>end-pos) corrupt("invalid undo region");
+                records.emplace(offset, Bytes(bytes.data()+pos, bytes.data()+pos+static_cast<std::size_t>(length)));
+                pos+=static_cast<std::size_t>(length);
+                previous_end=offset+length;
+            }
+            if (pos!=end || records.empty()) corrupt("invalid undo entry count");
+        }
+        for (const auto& [offset,data] : records) {
+            disk.write(offset,data.data(),data.size());
+            crash_checkpoint("recover_write");
+        }
+        disk.sync();
+        clear_undo();
     }
     void ensure_open(bool writing = false) const {
         if (closed) throw FsError(ErrorCode::closed, "filesystem has been closed");
@@ -465,9 +576,20 @@ struct FileSystem::Impl {
             fs.disk.write(std::uint64_t(fs.layout.db_start)*bs, data.data(), data.size());
         }
         void commit(std::uint32_t parent) {
-            // Data and indirect blocks were written to previously FREE space.
-            // A single mutex excludes observers throughout metadata publication.
-            // This is runtime rollback, NOT a crash-consistency transaction log.
+            Undo undo;
+            undo.emplace(std::uint64_t(fs.layout.ib_start)*bs, fs.inode_map);
+            undo.emplace(std::uint64_t(fs.layout.db_start)*bs, fs.data_map);
+            for (const auto& [id, raw] : originals)
+                undo.emplace(fs.inode_offset(id), Bytes(raw.begin(),raw.end()));
+            for (const auto& [id, bytes] : block_originals)
+                undo.emplace(std::uint64_t(id)*bs, Bytes(bytes.begin(),bytes.end()));
+            try { fs.publish_undo(undo); }
+            catch (...) {
+                // Publication may have reached disk. Do not start another transaction.
+                if (std::filesystem::exists(fs.journal)) fs.healthy=false;
+                throw;
+            }
+            crash_checkpoint("journal");
             try {
                 for (const auto& [id, bytes] : block_changes) {
                     fs.disk.write(std::uint64_t(id)*bs, bytes.data(), bytes.size());
@@ -475,11 +597,13 @@ struct FileSystem::Impl {
                 }
                 fs.disk.sync();
                 write_maps(imap, dmap);
+                crash_checkpoint("bitmap");
                 for (const auto& [id, raw] : changes)
                     if (id != parent) fs.disk.write(fs.inode_offset(id), raw.data(), raw.size());
                 const auto& raw = changes.at(parent);
                 fs.disk.write(fs.inode_offset(parent), raw.data(), raw.size());
                 fs.disk.sync();
+                crash_checkpoint("image_synced");
             } catch (...) {
                 const auto failure = std::current_exception();
                 try {
@@ -490,12 +614,16 @@ struct FileSystem::Impl {
                     for (const auto& [id, raw] : originals)
                         fs.disk.write(fs.inode_offset(id), raw.data(), raw.size());
                     write_maps(fs.inode_map, fs.data_map); fs.disk.sync();
+                    fs.clear_undo();
                 } catch (...) {
                     fs.healthy = false;
                     throw FsError(ErrorCode::io_error, "commit and rollback both failed; image needs inspection");
                 }
                 std::rethrow_exception(failure);
             }
+            try { fs.clear_undo(); }
+            catch (...) { fs.healthy=false; throw; }
+            crash_checkpoint("committed");
             fs.inode_map.swap(imap); fs.data_map.swap(dmap);
         }
     };
@@ -581,6 +709,10 @@ struct FileSystem::Impl {
 
 void FileSystem::format(const std::string& image, FormatOptions options) {
     const auto l = layout_for(options);
+    auto pending = std::filesystem::weakly_canonical(std::filesystem::u8path(image));
+    pending += ".undo";
+    if (std::filesystem::exists(pending))
+        throw FsError(ErrorCode::busy, "pending undo journal; recover its original image first");
     detail::Disk disk(image, true);
     disk.resize(l.capacity);
     const auto super = encode_super(l);

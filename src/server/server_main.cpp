@@ -238,30 +238,30 @@ public:
 
 private:
     void restore(std::uint64_t id) {
-        const auto manifest = storage_.manifest(id);
-        bool complete = false;
-        try {
-            storage_.read_result(id);
-            complete = true;
-        } catch (const FsError& error) {
-            if (error.code() != ErrorCode::not_found)
-                throw;
-        }
-        std::vector<bool> committed(manifest.tiles.size(), complete);
-        if (!complete) {
-            for (std::size_t i = 0; i < committed.size(); ++i) {
-                try {
-                    storage_.read_tile(id, i + 1);
-                    committed[i] = true;
-                } catch (const FsError& error) {
-                    if (error.code() != ErrorCode::not_found)
-                        throw;
-                }
+        const auto recovered = storage_.inspect_recovery(id);
+        if (!recovered)
+            return;
+        const auto& manifest = recovered->manifest;
+        auto complete = recovered->result_ready;
+        std::string failure = complete ? "" : "interrupted";
+        std::vector<bool> committed(manifest.tiles.size(), false);
+        for (const auto& attempt : recovered->committed)
+            committed.at(attempt.tile_id - 1) = true;
+
+        if (!complete && recovered->missing.empty()) {
+            try {
+                storage_.finalize(id);
+                complete = true;
+                failure.clear();
+            } catch (const FsError& error) {
+                std::cerr << "Cannot finalize recovered job " << id << ": " << error.what() << '\n';
+                failure = storage_error(error);
             }
         }
+        // Missing tiles stay interrupted until D can supply their durable attempt counters.
         owners_.emplace(id, manifest.owner);
         loop_.scheduler().restore_job(id, manifest.priority, manifest.operation, manifest.tiles,
-                                     committed, complete ? "" : "interrupted", Clock::now());
+                                     committed, std::move(failure), Clock::now());
         if (complete)
             ready_.insert(id);
     }

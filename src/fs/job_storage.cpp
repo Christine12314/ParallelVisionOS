@@ -243,6 +243,9 @@ StoredTile JobStorage::read_tile(std::uint64_t id,std::uint64_t tile) {
     return decode_tile(fs_.read(tile_path(id,tile)),m,tile);
 }
 Bytes JobStorage::finalize(std::uint64_t id) {
+    const auto entries = fs_.list(job_path(id));
+    if (std::any_of(entries.begin(), entries.end(), [](const auto& entry) { return entry.name=="result.json"; }))
+        return read_result(id);
     const auto m=manifest(id); std::vector<Image> tiles;
     for(std::size_t i=0;i<m.tiles.size();++i)
         tiles.push_back(decode_tile(fs_.read(tile_path(id,i+1)),m,i+1).result.image);
@@ -267,5 +270,36 @@ Bytes JobStorage::read_result(std::uint64_t id) {
            j.at("sha256")!=sha(bytes)) bad("final PNG marker mismatch");
     } catch(const FsError&){throw;} catch(const std::exception& e){bad(std::string("invalid final result marker: ")+e.what());}
     return bytes;
+}
+std::optional<RecoveryJob> JobStorage::inspect_recovery(std::uint64_t id) {
+    std::optional<Manifest> saved;
+    try { saved = manifest(id); }
+    catch (const FsError& e) { if (e.code()==ErrorCode::not_found) return std::nullopt; throw; }
+    try { (void)read_source(id); }
+    catch (const FsError& e) {
+        if (e.code()==ErrorCode::not_found) bad("published manifest has missing input");
+        throw;
+    }
+    RecoveryJob state{std::move(*saved), {}, {}, false};
+    for (std::size_t i=0; i<state.manifest.tiles.size(); ++i) {
+        const auto tile = static_cast<std::uint64_t>(i+1);
+        try {
+            state.committed.push_back(decode_tile(fs_.read(tile_path(id,tile)),state.manifest,tile).result.attempt);
+        } catch (const FsError& e) {
+            if (e.code()!=ErrorCode::not_found) throw;
+            state.missing.push_back(tile);
+        }
+    }
+    const auto entries = fs_.list(job_path(id));
+    if (std::any_of(entries.begin(),entries.end(),[](const auto& entry){return entry.name=="result.json";})) {
+        if (!state.missing.empty()) bad("published result has missing tiles");
+        try { (void)read_result(id); }
+        catch (const FsError& e) {
+            if (e.code()==ErrorCode::not_found) bad("published result has missing PNG");
+            throw;
+        }
+        state.result_ready=true;
+    }
+    return state;
 }
 } // namespace pv::storage

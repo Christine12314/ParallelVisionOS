@@ -30,15 +30,11 @@ python3 scripts/a_schedule_http_benchmark.py \
   build-ab/mkfs docs/evidence/a-week2-http-aging.csv
 ```
 
-## 下一步接口边界
-
-A 的恢复队列需要在服务重启时从 C 的持久状态判定每个图块是已有效提交、未提交还是提交中断，并只重派缺失图块。D 的 Attempt ID 与历史需要明确跨进程重启后的恢复规则，避免旧 Worker 结果被接受或历史重复。C 的任意崩溃点一致性与 D 的服务端异常续跑属于第二周联合验收；在这些契约和测试完成前，当前正式服务仍把未完成作业显示为 `interrupted`，不宣称自动续跑已完成。
-
 ## 已完成：恢复队列的调度层入口
 
 新增 `Scheduler::resume_job()`，输入必须是恢复适配层确认过的 manifest 图块矩形、每块的有效提交标志和最后 attempt 编号。入口保留有效提交图块，只将缺失图块加入原优先级队列，并从持久化 attempt 编号继续派发。单元测试检查部分提交保留、高优先级恢复作业入队顺序、Attempt ID 递增和旧 attempt 拒绝。
 
-这个接口是 A 内部调度层的独立工作，**尚未接入启动扫描或 HTTP 恢复 API**。当前 C 的 `JobStorage` 不提供 attempt 元数据；D 也尚未确认跨服务重启的 Attempt ID 与历史规则。A 不能据此从现有持久化数据安全地判定最后 attempt 或半提交结果。接入恢复闭环前必须完成 C/D 对接；未完成作业目前仍按 `interrupted` 处理。
+这个接口是 A 内部调度层的独立工作，**尚未接入启动扫描或 HTTP 恢复 API**。未完成作业目前仍按 `interrupted` 处理。
 
 ## 已完成：真实 HTTP 零延迟策略对比
 
@@ -67,8 +63,16 @@ python3 scripts/a_schedule_http_benchmark.py SERVER WORKER MKFS OUTPUT.csv --agi
 python3 scripts/a_http_load.py SERVER WORKER MKFS WORKER_DEMO OUTPUT.csv
 ```
 
-## 待 C/D 对接与剩余工作
+## C 已确认的恢复契约（2026-12-07）
 
-恢复接口对接需要 C 明确恢复扫描时各图块有效提交的原子判据、半写入处理和最后 attempt 元数据读写；D 明确 Attempt ID 跨重启延续策略、历史格式、旧结果拒绝规则及恢复事件/API 的 UI 消费字段。接到双方接口后，A 才能在启动扫描中调用 `resume_job()`，实现恢复 API 并参与服务端崩溃续跑联调。
+1. A 以读写模式挂载镜像，等文件系统自动恢复成功再调用 `JobStorage::inspect_recovery(job_id)`。挂载或文件系统恢复失败，停止恢复该镜像上的队列。
+2. C 先持久化回滚日志，再更新数据与元数据；同步镜像后删除日志并同步日志所在目录才算提交。重启时日志仍在则回滚。首次写入中断且回滚后的图块文件不存在，才会进入 `missing`。
+3. 无 manifest 的作业视为尚未发布，跳过。有 manifest 则须验证版本、作业 ID、图块布局及原图长度和摘要。图块文件通过身份、坐标、尺寸、通道、长度和校验和验证才进入 `committed`，并返回已提交的 Attempt ID。文件存在但校验失败或读取报错，A 不得按缺块重派。
+4. 已有完整图块且 `result.png` 与 `result.json` 完成标记的长度、摘要一致时，结果才就绪。图块齐全但完成标记尚未发布时，从已有图块重新拼接并保存结果，不重新派发图块。
+5. 对于可恢复的部分完成作业，A 用 `committed` 恢复完成状态，只对 `missing` 重新入队。缺失图块此前是否已经派发、用到哪个 Attempt ID，由 A/D 的持久记录提供；不能从 C 的缺失列表推断。
+
+C 的实现已推送到 `feat/c-week1`（`13d80e0`）。A 的正式服务启动时已接入 `inspect_recovery()`：未发布作业跳过，检查报错的作业记录错误且不入队。图块齐全但完成标记缺失时，服务直接调用 `finalize()` 补写；HTTP 回归测试通过移除完成标记验证启动后可以下载与串行参考一致的 PNG，且未新建图块执行记录。
+
+D 已确认将持久化图块 Attempt ID、执行历史和恢复事件，但远端尚无实现提交可供接入。仍需确认派发前持久化的调用点、读取接口及以 C 的有效提交修正旧历史的规则。缺块作业目前仍显示 `interrupted`，不会自动重派；接入 D 后再联调恢复 API 和真实崩溃续跑。
 
 A 后续仍有与 C/D 联合完成的恢复闭环、主分支集成、目标环境压力回归；当前已独立完成的 A 第二周代码与实验见本记录。

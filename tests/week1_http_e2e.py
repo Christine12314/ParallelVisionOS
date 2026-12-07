@@ -14,7 +14,7 @@ import time
 import urllib.error
 import urllib.request
 
-server, worker, demo, mkfs = sys.argv[1:]
+server, worker, demo, mkfs, fsctl = sys.argv[1:]
 env = dict(os.environ, PV_USER1_PASSWORD="test-one", PV_USER2_PASSWORD="test-two",
            PV_ADMIN_PASSWORD="test-admin")
 env.pop("PV_SCHEDULE_POLICY", None)
@@ -160,11 +160,15 @@ with tempfile.TemporaryDirectory(prefix="pv-week1-") as directory:
         print("concurrent_uploads:", json.dumps({"job_ids": [first, second],
               "distinct_accounts": True, "isolated_results_match_serial": True}))
 
+    # Leave all original tiles and the PNG intact, but remove the publication marker.
+    # With no Worker attempt history after restart, the result must come from saved tiles.
+    subprocess.run([fsctl, str(disk), "rm", f"/jobs/{first}/result.json"], check=True)
     with service(disk) as (request, server_pid):
         one = login(request, "user1", "test-one")
         admin = login(request, "admin", "test-admin")
         assert request(first_path, token=one)["result_ready"]
         assert request(first_path + "/download", token=one, raw=True) == references["blur"]
+        assert not request(first_path + "/tiles/1/history", token=one)["attempts"]
 
         job = upload(request, one, image, "blur", "normal")["job_id"]
         job_path = f"/api/jobs/{job}"

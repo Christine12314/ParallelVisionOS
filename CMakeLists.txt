@@ -12,7 +12,7 @@ if(TARGET pv_server)
     add_test(NAME week1_http_e2e COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/week1_http_e2e.py
       $<TARGET_FILE:pv_server> $<TARGET_FILE:pv_worker_process>
-      $<TARGET_FILE:pv_worker_demo> $<TARGET_FILE:mkfs>)
+      $<TARGET_FILE:pv_worker_demo> $<TARGET_FILE:mkfs> $<TARGET_FILE:fsctl>)
     set_tests_properties(week1_http_e2e PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} TIMEOUT 60)
   endif()
 endif()

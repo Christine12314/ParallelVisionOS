@@ -76,7 +76,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_and_test.ps1 -
 C 的第一周底层、业务存储适配及独立/真实 A/B 联调已完成。
 A 的 HTTP 占位替换、D 正式 attempt 控制器、真实前端与下载路由仍需组内接入，
 不能将测试程序内的提交/重派回调等同于正式服务已经连接。
-第二周 redo 日志、崩溃重放、服务端异常重启续跑尚未实现。
+以上是第一周验收范围。第二周存储恢复契约见 `ab-integration.md`。
 
 ## 依据用户压缩包的联合测试
 
