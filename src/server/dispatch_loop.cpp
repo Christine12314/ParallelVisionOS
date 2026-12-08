@@ -24,7 +24,9 @@ DispatchLoop::DispatchLoop(const std::filesystem::path& worker_executable, Polic
 
 void DispatchLoop::step(std::chrono::milliseconds timeout, const Source& source,
                         const OnResult& on_result, const OnExit& on_exit,
-                        const SourceError& on_source_error) {
+                        const SourceError& on_source_error,
+                        const BeforeDispatch& before_dispatch,
+                        const AfterDispatch& after_dispatch) {
     auto events = pool_.poll_once(timeout);
     for (auto& result : events.results)
         on_result(std::move(result));
@@ -50,8 +52,13 @@ void DispatchLoop::step(std::chrono::milliseconds timeout, const Source& source,
             continue;
         }
         const auto task = make_tile(*image, tile.rect, *attempt, job.operation);
-        if (pool_.dispatch(worker.pid, task))
+        if (before_dispatch)
+            before_dispatch(*attempt);
+        if (pool_.dispatch(worker.pid, task)) {
             scheduler_.dispatched(*attempt, worker.pid, now, Clock::now());
+            if (after_dispatch)
+                after_dispatch(*attempt, worker.pid);
+        }
     }
 }
 

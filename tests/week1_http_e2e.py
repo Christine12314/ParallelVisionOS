@@ -31,7 +31,7 @@ def eventually(operation, timeout=15):
 
 
 @contextlib.contextmanager
-def service(disk, **settings):
+def service(disk, crash=False, **settings):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -66,7 +66,8 @@ def service(disk, **settings):
             if process.poll() is None:
                 process.terminate()
             try:
-                assert process.wait(timeout=8) == 0
+                result = process.wait(timeout=8)
+                assert result == (-9 if crash else 0), result
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
@@ -161,27 +162,28 @@ with tempfile.TemporaryDirectory(prefix="pv-week1-") as directory:
               "distinct_accounts": True, "isolated_results_match_serial": True}))
 
     # Leave all original tiles and the PNG intact, but remove the publication marker.
-    # With no Worker attempt history after restart, the result must come from saved tiles.
+    # The result comes from saved tiles, and D's durable history survives restart.
     subprocess.run([fsctl, str(disk), "rm", f"/jobs/{first}/result.json"], check=True)
-    with service(disk) as (request, server_pid):
+    with service(disk, PV_WORKER_DELAY_MS="1800") as (request, server_pid):
         one = login(request, "user1", "test-one")
         admin = login(request, "admin", "test-admin")
         assert request(first_path, token=one)["result_ready"]
         assert request(first_path + "/download", token=one, raw=True) == references["blur"]
-        assert not request(first_path + "/tiles/1/history", token=one)["attempts"]
+        restored = request(first_path + "/tiles/1/history", token=one)["attempts"]
+        assert restored and restored[-1]["outcome"] in ("committed", "committed_recovered"), restored
+        assert "reserved_epoch_ms" in restored[-1], restored
 
         job = upload(request, one, image, "blur", "normal")["job_id"]
         job_path = f"/api/jobs/{job}"
 
-        def active_with_commits():
+        def active_worker():
             state = request("/api/admin/state", token=admin)
-            detail = next(item for item in state["jobs"] if item["job_id"] == job)
-            committed = [t["tile_id"] for t in detail["tiles"] if t["state"] == "committed"]
             active = [w for w in state["workers"] if w["assignment"]
                       and w["assignment"]["job_id"] == job and not w["stopping"]]
-            return (active[0], committed) if active and committed else None
+            return active[0] if active else None
 
-        target, committed = eventually(active_with_commits)
+        target = eventually(active_worker)
+        committed = []
         victim = target["pid"]
         status = Path(f"/proc/{victim}/status").read_text()
         assert f"PPid:\t{server_pid}\n" in status, status
@@ -196,6 +198,32 @@ with tempfile.TemporaryDirectory(prefix="pv-week1-") as directory:
         evidence = check_recovery(request, admin, target, "process_exit")
         print("terminal_recovery:", json.dumps(dict(evidence, retained_tiles=committed,
               final_sha256=hashlib.sha256(result).hexdigest())))
+
+    # A killed server must retain D's reserved attempt IDs and resume only C's missing tiles.
+    restart_disk = path / "restart.img"
+    subprocess.run([mkfs, str(restart_disk), "16", "256"], check=True)
+    with service(restart_disk, crash=True, PV_WORKER_DELAY_MS="3000") as (request, server_pid):
+        one = login(request, "user1", "test-one")
+        admin = login(request, "admin", "test-admin")
+        saved = upload(request, one, image, "gray", "normal")["job_id"]
+        eventually(lambda: request(f"/api/jobs/{saved}", token=one)["result_ready"])
+        pending = upload(request, one, image, "blur", "normal")["job_id"]
+        eventually(lambda: len([w for w in request("/api/admin/state", token=admin)["workers"]
+                               if w["assignment"] and w["assignment"]["job_id"] == pending]) == 4)
+        os.kill(server_pid, 9)
+    with service(restart_disk) as (request, _):
+        one = login(request, "user1", "test-one")
+        assert request(f"/api/jobs/{saved}", token=one)["result_ready"]
+        assert request(f"/api/jobs/{saved}/download", token=one, raw=True) == references["gray"]
+        eventually(lambda: request(f"/api/jobs/{pending}", token=one)["result_ready"])
+        assert request(f"/api/jobs/{pending}/download", token=one, raw=True) == references["blur"]
+        for tile in range(1, 5):
+            attempts = request(f"/api/jobs/{pending}/tiles/{tile}/history", token=one)["attempts"]
+            assert [int(a["attempt_id"]) for a in attempts] == [1, 2], attempts
+            assert attempts[0]["outcome"] == "interrupted_by_restart", attempts
+            assert attempts[1]["outcome"] == "committed", attempts
+        print("server_restart:", json.dumps({"saved_job": saved, "resumed_job": pending,
+              "old_attempt_ids_not_reused": True, "result_matches_serial": True}))
 
     for policy, take_short in (("fcfs", False), ("sjf", True)):
         mode_disk = path / f"{policy}.img"

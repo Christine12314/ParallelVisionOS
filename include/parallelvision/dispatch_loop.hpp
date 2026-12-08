@@ -13,6 +13,8 @@ public:
     using OnResult = std::function<void(TileResult&&)>;
     using SourceError = std::function<void(std::uint64_t, const std::exception&)>;
     using OnExit = std::function<void(const WorkerExit&)>;
+    using BeforeDispatch = std::function<void(Attempt)>;
+    using AfterDispatch = std::function<void(Attempt, pid_t)>;
 
     explicit DispatchLoop(const std::filesystem::path& worker_executable,
                           Policy policy = Policy::priority,
@@ -20,7 +22,8 @@ public:
                           std::chrono::milliseconds aging_after = std::chrono::seconds(2));
 
     void step(std::chrono::milliseconds timeout, const Source& source,
-              const OnResult& on_result, const OnExit& on_exit, const SourceError& on_source_error = {});
+              const OnResult& on_result, const OnExit& on_exit, const SourceError& on_source_error = {},
+              const BeforeDispatch& before_dispatch = {}, const AfterDispatch& after_dispatch = {});
 
     Scheduler& scheduler() { return scheduler_; }
     std::vector<WorkerState> workers() const { return pool_.snapshot(); }

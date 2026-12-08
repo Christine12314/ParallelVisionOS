@@ -34,7 +34,7 @@ python3 scripts/a_schedule_http_benchmark.py \
 
 新增 `Scheduler::resume_job()`，输入必须是恢复适配层确认过的 manifest 图块矩形、每块的有效提交标志和最后 attempt 编号。入口保留有效提交图块，只将缺失图块加入原优先级队列，并从持久化 attempt 编号继续派发。单元测试检查部分提交保留、高优先级恢复作业入队顺序、Attempt ID 递增和旧 attempt 拒绝。
 
-这个接口是 A 内部调度层的独立工作，**尚未接入启动扫描或 HTTP 恢复 API**。未完成作业目前仍按 `interrupted` 处理。
+此段记录的是 12 月 5 日的阶段状态。12 月 8 日已接入正式服务，见文末“与 D 的恢复闭环”。
 
 ## 已完成：真实 HTTP 零延迟策略对比
 
@@ -73,6 +73,19 @@ python3 scripts/a_http_load.py SERVER WORKER MKFS WORKER_DEMO OUTPUT.csv
 
 C 的实现已推送到 `feat/c-week1`（`13d80e0`）。A 的正式服务启动时已接入 `inspect_recovery()`：未发布作业跳过，检查报错的作业记录错误且不入队。图块齐全但完成标记缺失时，服务直接调用 `finalize()` 补写；HTTP 回归测试通过移除完成标记验证启动后可以下载与串行参考一致的 PNG，且未新建图块执行记录。
 
-D 已确认将持久化图块 Attempt ID、执行历史和恢复事件，但远端尚无实现提交可供接入。仍需确认派发前持久化的调用点、读取接口及以 C 的有效提交修正旧历史的规则。缺块作业目前仍显示 `interrupted`，不会自动重派；接入 D 后再联调恢复 API 和真实崩溃续跑。
+D 的实现已在 12 月 8 日推送，以下接入记录取代此处的待办状态。
 
-A 后续仍有与 C/D 联合完成的恢复闭环、主分支集成、目标环境压力回归；当前已独立完成的 A 第二周代码与实验见本记录。
+## 与 D 的恢复闭环（2026-12-08）
+
+A 已合入 `feat/d-week2` 的 `14cc416` 并在正式服务中接入 `RecoveryStore`。派发顺序为：调度器取候选、持久化预留 Attempt、交给 Worker、推进调度状态、持久化 Worker PID 和运行状态。预留写入失败时不派发；派发后的持久化失败会使服务停止，避免继续使用不确定的 Attempt 状态。图块提交、提交失败与 Worker 异常退出会写入 durable 执行历史；与作业有关的恢复事件也写盘。
+
+重启时先由 C 挂载和检查镜像，再由 D 载入并与 C 的 `committed`/`missing` 分类对账，最后用 `Scheduler::resume_job()` 恢复队列。C 已提交图块保持完成，仅明确缺失的图块重派，Attempt ID 从持久化最大值继续。图块齐全但最终完成标记缺失时调用 C 的 `finalize()` 补写。损坏或无法读取的作业不会被当作缺失图块重派。HTTP 图块历史和管理员恢复事件包含重启前记录；持久化时间使用独立的 `*_epoch_ms` 字段，页面按本地日期时间展示。
+
+Ubuntu 24.04 WSL2 Release 构建通过。CTest **11/11**：新增 HTTP 端到端用例强制杀死服务进程，确认已完成作业保持可下载、未完成作业的四个图块从 Attempt 2 续跑、历史保留 Attempt 1 的 `interrupted_by_restart`、最终 PNG 与串行参考逐字节一致。C 的存储崩溃恢复与 D 的独立恢复测试也通过。复现：
+
+```bash
+cmake --build build-ab --parallel 1
+ctest --test-dir build-ab --output-on-failure -j1
+```
+
+剩余跨成员工作是把 A/C/D 合并到主分支，统一运行环境并完成全组演示验收；恢复调用接口本身已经接通。无作业归属的 Worker 退出事件无法写入按作业存储的 `recovery.json`，仅在当前进程的管理员事件流显示。

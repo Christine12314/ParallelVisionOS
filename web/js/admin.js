@@ -37,7 +37,8 @@
 
         if (token !== PVApi.session.token) return;
         events.sort((a, b) =>
-            (a.dispatched_ms || 0) - (b.dispatched_ms || 0)
+            (a.dispatched_epoch_ms || a.dispatched_ms || 0) -
+            (b.dispatched_epoch_ms || b.dispatched_ms || 0)
         );
 
         $("admin-history").innerHTML = events.map(item => `
@@ -50,8 +51,12 @@
                     | ${escapeHTML(item.outcome)}
                 </div>
                 <div class="hint">
-                    派发：${escapeHTML(item.dispatched_ms)} ms
-                    | 结束：${escapeHTML(item.ended_ms ?? "执行中")} ms
+                    派发：${escapeHTML(item.dispatched_epoch_ms
+                        ? new Date(item.dispatched_epoch_ms).toLocaleString()
+                        : `${item.dispatched_ms} ms`)}
+                    | 结束：${escapeHTML(item.ended_epoch_ms
+                        ? new Date(item.ended_epoch_ms).toLocaleString()
+                        : item.ended_ms == null ? "执行中" : `${item.ended_ms} ms`)}
                 </div>
             </div>
         `).join("") || "<p>暂无执行历史</p>";
@@ -64,7 +69,9 @@
         $("admin-recovery-events").innerHTML = (state.events || []).filter(event =>
             event.type !== "tile_committed"
         ).slice(-20).reverse().map(event =>
-            `<div class="history-item">${escapeHTML(event.time_ms)} ms
+            `<div class="history-item">${escapeHTML(event.epoch_ms
+                ? new Date(event.epoch_ms).toLocaleString()
+                : `${event.time_ms} ms`)}
             | ${escapeHTML(event.type)} | PID ${escapeHTML(event.pid)}
             | ${escapeHTML(event.detail)}</div>`
         ).join("") || "<p>暂无恢复事件</p>";

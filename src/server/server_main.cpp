@@ -1,5 +1,6 @@
 #include "http_jobs.hpp"
 #include "parallelvision/recovery_controller.hpp"
+#include "parallelvision/recovery_store.hpp"
 #include "parallelvision/storage.hpp"
 
 #include <atomic>
@@ -108,7 +109,7 @@ int bounded_number(std::string_view input, int min, int max, const char* label) 
 class JobService {
 public:
     JobService(DispatchLoop& loop, oslab::fs::FileSystem& fs)
-        : loop_(loop), storage_(fs), recovery_(loop, [this](const TileResult& result) {
+        : loop_(loop), storage_(fs), durable_(fs), recovery_(loop, [this](const TileResult& result) {
             try {
                 storage_.store_tile(result);
                 return true;
@@ -127,7 +128,7 @@ public:
             last_id_ = std::max(last_id_, id);
             try {
                 restore(id);
-            } catch (const FsError& error) {
+            } catch (const std::exception& error) {
                 std::cerr << "Skipping stored job " << id << ": " << error.what() << '\n';
             }
         }
@@ -180,9 +181,17 @@ public:
             }
             return source_;
         }, [&](TileResult&& result) {
-            const auto id = result.attempt.job_id;
+            const auto attempt = result.attempt;
+            const auto pid = result.pid;
+            const auto id = attempt.job_id;
+            const auto first_event = recovery_.events().size();
             commit_error_.reset();
             const auto disposition = recovery_.on_result(std::move(result));
+            if (disposition == ResultDisposition::committed || disposition == ResultDisposition::requeued)
+                durable_.finish_attempt(attempt, pid,
+                    disposition == ResultDisposition::committed ? "committed" : "commit_failed",
+                    recovery::WallClock::now());
+            persist_events(id, first_event);
             if (disposition == ResultDisposition::requeued) {
                 // C reports persistent storage failures. Remove D's immediate requeue
                 // before this event loop can dispatch it again.
@@ -203,7 +212,17 @@ public:
                 }
             }
         }, [&](const WorkerExit& exit) {
+            const auto first_event = recovery_.events().size();
             recovery_.on_worker_exit(exit);
+            if (exit.assignment) {
+                const auto& tile = loop_.scheduler().jobs().at(exit.assignment->job_id)
+                                       .tiles.at(exit.assignment->tile_id - 1);
+                if (!tile.history.empty() && tile.history.back().id == *exit.assignment &&
+                    tile.history.back().ended)
+                    durable_.finish_attempt(*exit.assignment, exit.pid,
+                        tile.history.back().outcome, recovery::WallClock::now());
+                persist_events(exit.assignment->job_id, first_event);
+            }
             if (exit.assignment && exit.assignment->attempt_id >= 3) {
                 const auto& job = loop_.scheduler().jobs().at(exit.assignment->job_id);
                 const auto& tile = job.tiles.at(exit.assignment->tile_id - 1);
@@ -213,6 +232,10 @@ public:
         }, [&](std::uint64_t id, const std::exception& error) {
             std::cerr << "Cannot load source for job " << id << ": " << error.what() << '\n';
             fail(id, "source_read_failed");
+        }, [&](Attempt attempt) {
+            durable_.reserve_attempt(attempt, recovery::WallClock::now());
+        }, [&](Attempt attempt, pid_t pid) {
+            durable_.mark_dispatched(attempt, pid, recovery::WallClock::now());
         });
     }
 
@@ -221,6 +244,36 @@ public:
                               loop_.workers(), owners_, start_);
         for (const auto id : ready_)
             view.jobs.at(id).detail["result_ready"] = true;
+        for (const auto& [id, state] : recovered_) {
+            auto& job = view.jobs.at(id);
+            for (std::size_t i = 0; i < state.tiles.size(); ++i) {
+                auto old = json::array();
+                for (const auto& record : state.tiles[i].history) {
+                    json entry{{"job_id", std::to_string(id)},
+                        {"tile_id", std::to_string(i + 1)},
+                        {"attempt_id", std::to_string(record.id.attempt_id)},
+                        {"pid", record.pid}, {"reserved_epoch_ms", record.reserved_ms},
+                        {"outcome", record.outcome}};
+                    entry["dispatched_epoch_ms"] = record.dispatched_ms
+                        ? json(*record.dispatched_ms) : json(nullptr);
+                    entry["ended_epoch_ms"] = record.ended_ms
+                        ? json(*record.ended_ms) : json(nullptr);
+                    old.push_back(std::move(entry));
+                }
+                old.insert(old.end(), job.history[i].begin(), job.history[i].end());
+                job.history[i] = std::move(old);
+            }
+            for (const auto& event : state.events) {
+                json item{{"type", event.type}, {"pid", event.pid},
+                    {"detail", event.detail}, {"epoch_ms", event.time_ms}};
+                if (event.attempt) {
+                    item["job_id"] = std::to_string(id);
+                    item["tile_id"] = std::to_string(event.attempt->tile_id);
+                    item["attempt_id"] = std::to_string(event.attempt->attempt_id);
+                }
+                view.events.push_back(std::move(item));
+            }
+        }
         const auto& events = recovery_.events();
         for (std::size_t i = events.size() > 100 ? events.size() - 100 : 0; i < events.size(); ++i) {
             const auto& event = events[i];
@@ -244,9 +297,7 @@ private:
         const auto& manifest = recovered->manifest;
         auto complete = recovered->result_ready;
         std::string failure = complete ? "" : "interrupted";
-        std::vector<bool> committed(manifest.tiles.size(), false);
-        for (const auto& attempt : recovered->committed)
-            committed.at(attempt.tile_id - 1) = true;
+        auto state = durable_.reconcile(*recovered, recovery::WallClock::now());
 
         if (!complete && recovered->missing.empty()) {
             try {
@@ -258,10 +309,12 @@ private:
                 failure = storage_error(error);
             }
         }
-        // Missing tiles stay interrupted until D can supply their durable attempt counters.
         owners_.emplace(id, manifest.owner);
-        loop_.scheduler().restore_job(id, manifest.priority, manifest.operation, manifest.tiles,
-                                     committed, std::move(failure), Clock::now());
+        loop_.scheduler().resume_job(id, manifest.priority, manifest.operation, manifest.tiles,
+                                    recovery::scheduler_tiles(state), Clock::now());
+        recovered_.emplace(id, std::move(state));
+        if (recovered->missing.empty() && !complete)
+            fail(id, failure.c_str());
         if (complete)
             ready_.insert(id);
     }
@@ -273,6 +326,15 @@ private:
         }
     }
 
+    void persist_events(std::uint64_t job_id, std::size_t first) {
+        const auto& events = recovery_.events();
+        for (std::size_t i = first; i < events.size(); ++i) {
+            const auto& event = events[i];
+            durable_.append_event(job_id, recovery::WallClock::now(), event.type,
+                                  event.pid, event.attempt, event.detail);
+        }
+    }
+
     void fail(std::uint64_t id, const char* error) {
         loop_.scheduler().fail_job(id, error, Clock::now());
         release_source(id);
@@ -280,7 +342,9 @@ private:
 
     DispatchLoop& loop_;
     storage::JobStorage storage_;
+    recovery::RecoveryStore durable_;
     RecoveryController recovery_;
+    std::map<std::uint64_t, recovery::RecoveryState> recovered_;
     std::optional<ErrorCode> commit_error_;
     Clock::time_point start_ = Clock::now();
     std::map<std::uint64_t, std::string> owners_;
