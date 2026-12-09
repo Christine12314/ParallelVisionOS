@@ -379,6 +379,11 @@ int serve(const std::filesystem::path& worker, const std::string& disk, int port
     oslab::fs::FileSystem fs(disk);
     DispatchLoop loop(worker, policy, std::chrono::milliseconds(delay),
                       std::chrono::milliseconds(aging_after_ms));
+    if (const auto* dynamic = std::getenv("PV_DYNAMIC_WORKERS")) {
+        if (std::string_view(dynamic) != "1")
+            throw std::invalid_argument("PV_DYNAMIC_WORKERS must be 1 when set");
+        loop.enable_dynamic_workers();
+    }
     JobService jobs(loop, fs);
     CommandQueue commands;
     auto snapshot = jobs.snapshot();

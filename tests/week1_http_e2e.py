@@ -235,11 +235,25 @@ with tempfile.TemporaryDirectory(prefix="pv-week1-") as directory:
                 assert attempts[1]["outcome"] == "committed", attempts
                 retried += 1
             else:
-                assert ids == [1] and attempts[0]["outcome"] == "committed", attempts
+                assert ids == [1] and attempts[0]["outcome"] in (
+                    "committed", "committed_recovered"), attempts
         assert retried >= 1 and running_before, (committed_before, running_before, retried)
         print("server_restart:", json.dumps({"saved_job": saved, "resumed_job": pending,
               "committed_before_crash": len(committed_before), "retried_tiles": retried,
               "old_attempt_ids_not_reused": True, "result_matches_serial": True}))
+
+    dynamic_disk = path / "dynamic.img"
+    subprocess.run([mkfs, str(dynamic_disk), "16", "256"], check=True)
+    with service(dynamic_disk, PV_DYNAMIC_WORKERS="1", PV_WORKER_DELAY_MS="1800") as (request, _):
+        one = login(request, "user1", "test-one")
+        admin = login(request, "admin", "test-admin")
+        dynamic_job = upload(request, one, image, "gray", "normal")["job_id"]
+        peak = eventually(lambda: (count if (count := len(request(
+            "/api/admin/state", token=admin)["workers"])) > 4 else None))
+        eventually(lambda: request(f"/api/jobs/{dynamic_job}", token=one)["result_ready"])
+        assert request(f"/api/jobs/{dynamic_job}/download", token=one, raw=True) == references["gray"]
+        eventually(lambda: len(request("/api/admin/state", token=admin)["workers"]) == 4)
+        print("dynamic_server:", json.dumps({"peak_workers": peak, "idle_workers": 4}))
 
     for policy, take_short in (("fcfs", False), ("sjf", True)):
         mode_disk = path / f"{policy}.img"

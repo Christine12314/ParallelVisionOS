@@ -88,4 +88,21 @@ cmake --build build-ab --parallel 1
 ctest --test-dir build-ab --output-on-failure -j1
 ```
 
-剩余跨成员工作是把 A/C/D 合并到主分支，统一运行环境并完成全组演示验收；恢复调用接口本身已经接通。无作业归属的 Worker 退出事件无法写入按作业存储的 `recovery.json`，仅在当前进程的管理员事件流显示。
+## 12 月 9 日补充验收与全组集成
+
+服务异常退出测试已扩展为同一作业的混合图块状态：等待部分图块持久提交、另一些图块正在执行时强制终止服务。重启后，已提交图块保留原 Attempt，运行中且未提交的图块以递增 Attempt 重派；最终 PNG 与串行参考逐字节一致。WSL 系统时间短暂回调曾触发 D 历史校验失败；A 现以启动时的墙钟锚点加单调时钟间隔生成持久化时间，避免同一服务进程内的时间倒退。D 的重启对账也将结束时间夹在此前派发时间之后，新增回归检查墙钟回调后恢复文件仍可读取。
+
+已合入 B 第二周交付 `f4f3c49` 的实验入口、脚本和原始证据。正式服务新增可选 `PV_DYNAMIC_WORKERS=1`，每轮派发后把剩余就绪图块数交给 B 的动态池采样；默认仍为固定四进程。HTTP 回归增加动态扩容、空闲缩容和最终 PNG 校验。
+
+最终 Ubuntu 24.04 WSL2 Release 构建的整套 CTest 为 **12/12 通过**，新增 B 的 `worker_experiment_smoke`，其余包括 HTTP、C 存储崩溃恢复、D 重启状态和 A 调度测试。
+
+在这份 A/B/C/D 集成构建上，使用默认固定四进程和零演示延迟重跑 [126 作业 HTTP 压力验收](evidence/a-week2-http-load-integrated.csv)：2、4、8 个客户端各三轮，共九个独立镜像；全部作业成功下载并与串行参考逐字节一致，所有输出 SHA-256 相同，作业 ID 唯一，跨账号下载被拒绝。脚本会轮询真实进度并保留每个作业的上传及完成耗时。复现：
+
+```bash
+python3 scripts/a_http_load.py build-ab/src/server/pv_server \
+  build-ab/src/worker/pv_worker_process build-ab/mkfs \
+  build-ab/src/worker/pv_worker_demo \
+  docs/evidence/a-week2-http-load-integrated.csv
+```
+
+无作业归属的 Worker 退出事件无法写入按作业存储的 `recovery.json`，仅在当前进程的管理员事件流显示。全组统一环境的现场演示仍需全员执行。

@@ -60,6 +60,7 @@ void DispatchLoop::step(std::chrono::milliseconds timeout, const Source& source,
                 after_dispatch(*attempt, worker.pid);
         }
     }
+    pool_.sample_load(scheduler_.ready_count(), Clock::now());
 }
 
 } // namespace pv

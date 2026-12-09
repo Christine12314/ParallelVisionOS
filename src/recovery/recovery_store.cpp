@@ -476,7 +476,8 @@ RecoveryState RecoveryStore::reconcile(
             }
 
             if (!history.empty() && !history.back().ended_ms) {
-                history.back().ended_ms = now_ms;
+                history.back().ended_ms = std::max(now_ms,
+                    history.back().dispatched_ms.value_or(history.back().reserved_ms));
                 history.back().outcome = "committed_recovered";
             }
             state.events.push_back({
@@ -490,7 +491,8 @@ RecoveryState RecoveryStore::reconcile(
         } else {
             recovered.committed = false;
             if (!history.empty() && !history.back().ended_ms) {
-                history.back().ended_ms = now_ms;
+                history.back().ended_ms = std::max(now_ms,
+                    history.back().dispatched_ms.value_or(history.back().reserved_ms));
                 history.back().outcome = "interrupted_by_restart";
             }
             state.events.push_back({

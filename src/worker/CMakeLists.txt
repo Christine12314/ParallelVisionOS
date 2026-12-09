@@ -24,4 +24,8 @@ if(BUILD_TESTING)
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
   add_test(NAME offline_image_backup COMMAND ${Python3_EXECUTABLE}
     "${CMAKE_CURRENT_LIST_DIR}/../../tests/test_disk_backup.py")
+  add_test(NAME worker_experiment_smoke COMMAND ${Python3_EXECUTABLE}
+    "${CMAKE_CURRENT_LIST_DIR}/../../scripts/benchmark_worker.py"
+    $<TARGET_FILE:pv_worker_demo> --smoke)
+  set_tests_properties(worker_experiment_smoke PROPERTIES TIMEOUT 20)
 endif()

@@ -309,6 +309,35 @@ void corrupt_state_is_not_treated_as_empty() {
     }
 }
 
+void backward_wall_clock_does_not_corrupt_reconciliation() {
+    Fixture fixture;
+    constexpr std::uint64_t job_id = 106;
+    {
+        FileSystem filesystem(fixture.image.string());
+        JobStorage storage(filesystem);
+        create_gray_job(storage, job_id);
+        RecoveryStore recovery(filesystem);
+        const Attempt attempt{job_id, 1, 1};
+        recovery.reserve_attempt(attempt, at_ms(7000));
+        recovery.mark_dispatched(attempt, ::getpid(), at_ms(8000));
+        filesystem.close();
+    }
+    {
+        FileSystem filesystem(fixture.image.string());
+        JobStorage storage(filesystem);
+        RecoveryStore recovery(filesystem);
+        const auto stored = storage.inspect_recovery(job_id);
+        check(stored.has_value(), "stored job disappeared");
+        const auto state = recovery.reconcile(*stored, at_ms(4000));
+        check(state.tiles[0].history.back().ended_ms == 8000,
+              "restart timestamp preceded dispatched timestamp");
+        check(recovery.load(job_id, 1).tiles[0].history.back().outcome ==
+                  "interrupted_by_restart",
+              "clamped restart state was not durable and readable");
+        filesystem.close();
+    }
+}
+
 } // namespace
 
 int main() {
@@ -318,6 +347,7 @@ int main() {
         committed_tile_overrides_running_history();
         old_attempt_result_is_rejected_after_resume();
         corrupt_state_is_not_treated_as_empty();
+        backward_wall_clock_does_not_corrupt_reconciliation();
         std::cout << "D recovery store restart scenarios: PASS\n";
         return 0;
     } catch (const std::exception& error) {
