@@ -190,7 +190,7 @@ public:
             if (disposition == ResultDisposition::committed || disposition == ResultDisposition::requeued)
                 durable_.finish_attempt(attempt, pid,
                     disposition == ResultDisposition::committed ? "committed" : "commit_failed",
-                    recovery::WallClock::now());
+                    durable_time());
             persist_events(id, first_event);
             if (disposition == ResultDisposition::requeued) {
                 // C reports persistent storage failures. Remove D's immediate requeue
@@ -220,7 +220,7 @@ public:
                 if (!tile.history.empty() && tile.history.back().id == *exit.assignment &&
                     tile.history.back().ended)
                     durable_.finish_attempt(*exit.assignment, exit.pid,
-                        tile.history.back().outcome, recovery::WallClock::now());
+                        tile.history.back().outcome, durable_time());
                 persist_events(exit.assignment->job_id, first_event);
             }
             if (exit.assignment && exit.assignment->attempt_id >= 3) {
@@ -233,9 +233,9 @@ public:
             std::cerr << "Cannot load source for job " << id << ": " << error.what() << '\n';
             fail(id, "source_read_failed");
         }, [&](Attempt attempt) {
-            durable_.reserve_attempt(attempt, recovery::WallClock::now());
+            durable_.reserve_attempt(attempt, durable_time());
         }, [&](Attempt attempt, pid_t pid) {
-            durable_.mark_dispatched(attempt, pid, recovery::WallClock::now());
+            durable_.mark_dispatched(attempt, pid, durable_time());
         });
     }
 
@@ -297,7 +297,7 @@ private:
         const auto& manifest = recovered->manifest;
         auto complete = recovered->result_ready;
         std::string failure = complete ? "" : "interrupted";
-        auto state = durable_.reconcile(*recovered, recovery::WallClock::now());
+        auto state = durable_.reconcile(*recovered, durable_time());
 
         if (!complete && recovered->missing.empty()) {
             try {
@@ -330,9 +330,14 @@ private:
         const auto& events = recovery_.events();
         for (std::size_t i = first; i < events.size(); ++i) {
             const auto& event = events[i];
-            durable_.append_event(job_id, recovery::WallClock::now(), event.type,
+            durable_.append_event(job_id, durable_time(), event.type,
                                   event.pid, event.attempt, event.detail);
         }
+    }
+
+    recovery::WallClock::time_point durable_time() const {
+        return wall_start_ + std::chrono::duration_cast<recovery::WallClock::duration>(
+            Clock::now() - start_);
     }
 
     void fail(std::uint64_t id, const char* error) {
@@ -347,6 +352,7 @@ private:
     std::map<std::uint64_t, recovery::RecoveryState> recovered_;
     std::optional<ErrorCode> commit_error_;
     Clock::time_point start_ = Clock::now();
+    recovery::WallClock::time_point wall_start_ = recovery::WallClock::now();
     std::map<std::uint64_t, std::string> owners_;
     std::set<std::uint64_t> ready_;
     std::uint64_t last_id_ = 0, source_id_ = 0;

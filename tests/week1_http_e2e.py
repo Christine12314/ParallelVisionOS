@@ -208,8 +208,14 @@ with tempfile.TemporaryDirectory(prefix="pv-week1-") as directory:
         saved = upload(request, one, image, "gray", "normal")["job_id"]
         eventually(lambda: request(f"/api/jobs/{saved}", token=one)["result_ready"])
         pending = upload(request, one, image, "blur", "normal")["job_id"]
-        eventually(lambda: len([w for w in request("/api/admin/state", token=admin)["workers"]
-                               if w["assignment"] and w["assignment"]["job_id"] == pending]) == 4)
+        def partially_committed():
+            state = request("/api/admin/state", token=admin)
+            detail = next(item for item in state["jobs"] if item["job_id"] == pending)
+            committed = {int(t["tile_id"]) for t in detail["tiles"] if t["state"] == "committed"}
+            running = {int(t["tile_id"]) for t in detail["tiles"] if t["state"] == "running"}
+            return (committed, running) if committed and running else None
+
+        committed_before, running_before = eventually(partially_committed)
         os.kill(server_pid, 9)
     with service(restart_disk) as (request, _):
         one = login(request, "user1", "test-one")
@@ -217,12 +223,22 @@ with tempfile.TemporaryDirectory(prefix="pv-week1-") as directory:
         assert request(f"/api/jobs/{saved}/download", token=one, raw=True) == references["gray"]
         eventually(lambda: request(f"/api/jobs/{pending}", token=one)["result_ready"])
         assert request(f"/api/jobs/{pending}/download", token=one, raw=True) == references["blur"]
-        for tile in range(1, 5):
+        retried = 0
+        for tile in range(1, 13):
             attempts = request(f"/api/jobs/{pending}/tiles/{tile}/history", token=one)["attempts"]
-            assert [int(a["attempt_id"]) for a in attempts] == [1, 2], attempts
-            assert attempts[0]["outcome"] == "interrupted_by_restart", attempts
-            assert attempts[1]["outcome"] == "committed", attempts
+            ids = [int(a["attempt_id"]) for a in attempts]
+            if tile in committed_before:
+                assert ids == [1] and attempts[0]["outcome"] in (
+                    "committed", "committed_recovered"), attempts
+            elif ids == [1, 2]:
+                assert attempts[0]["outcome"] == "interrupted_by_restart", attempts
+                assert attempts[1]["outcome"] == "committed", attempts
+                retried += 1
+            else:
+                assert ids == [1] and attempts[0]["outcome"] == "committed", attempts
+        assert retried >= 1 and running_before, (committed_before, running_before, retried)
         print("server_restart:", json.dumps({"saved_job": saved, "resumed_job": pending,
+              "committed_before_crash": len(committed_before), "retried_tiles": retried,
               "old_attempt_ids_not_reused": True, "result_matches_serial": True}))
 
     for policy, take_short in (("fcfs", False), ("sjf", True)):
