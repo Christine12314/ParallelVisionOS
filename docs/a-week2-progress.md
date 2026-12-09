@@ -106,3 +106,7 @@ python3 scripts/a_http_load.py build-ab/src/server/pv_server \
 ```
 
 无作业归属的 Worker 退出事件无法写入按作业存储的 `recovery.json`，仅在当前进程的管理员事件流显示。全组统一环境的现场演示仍需全员执行。
+
+## 主分支交接
+
+上述 A/B/C/D 集成提交 `3375ea6` 已同时推送到 `feat/a-week1` 和 `main`。主分支对应同一份通过 12 项 CTest 与 126 作业压力验收的源码。后续若 B、C、D 增补第二周故障注入或展示内容，应从该主分支继续合入并重跑相应验收。
