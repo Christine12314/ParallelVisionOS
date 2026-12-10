@@ -1,0 +1,5 @@
+scenario,repeat,seed,committed_before_crash,late_committed_tiles,redispatched_tiles,attempt_ids_incremented,recovery_seconds,result_matches_serial,result_sha256
+worker_executing,1,20261210,0,0,4,True,7.226,True,8ef2a0bae598c2630ab12e093f88c5f92a6e943bb5f6cb30604f37a384c3aee4
+partial_commit,1,20261210,1,0,4,True,7.305,True,8ef2a0bae598c2630ab12e093f88c5f92a6e943bb5f6cb30604f37a384c3aee4
+worker_executing,2,20261211,0,0,4,True,7.263,True,ac491a24ba4edfd2c40d252f4353476898c455c7d97320dfafd9d933199293a0
+partial_commit,2,20261211,1,0,4,True,7.108,True,ac491a24ba4edfd2c40d252f4353476898c455c7d97320dfafd9d933199293a0
