@@ -10,6 +10,8 @@ on:
       - 'tests/**'
       - 'scripts/disk_backup.py'
       - 'scripts/benchmark_worker.py'
+      - 'scripts/benchmark_dynamic_pool.py'
+      - 'scripts/benchmark_dynamic_http.py'
       - '.github/workflows/worker.yml'
   workflow_dispatch:
 
@@ -22,11 +24,11 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: Install OpenCV
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libopencv-dev
+      - name: Install integrated project dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake python3 pkg-config libopencv-dev libcpp-httplib-dev nlohmann-json3-dev
       - name: Build
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPV_BUILD_HTTP_AUTH=ON
           cmake --build build --parallel 2
       - name: Run tests and capture a recovery example
         shell: bash

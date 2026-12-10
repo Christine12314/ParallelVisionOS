@@ -23,11 +23,13 @@
 | `poll_once(timeout)` | 调度循环周期调用，例如 20ms。先把 results 交给 D，再把 exits 交给 D。处理完一批后再派发。 |
 | `enable_dynamic(policy)`、`sample_load(ready_count)` | 可选扩展。在按优先级派发后传入两条就绪队列剩余图块总数，按同一时钟采样。 |
 
-正式 `DispatchLoop` 当前固定四进程。若验收动态模式，由 A 在现有单线程循环内加开关，
-启动时调用 `enable_dynamic`，每轮结果、退出处理及派发后，
-用 `sample_load(scheduler.ready_count(), Clock::now())` 提交剩余队列深度。默认采样周期 250ms，
-连续 3 个采样达到条件后调整，冷却 1000ms，缩容仅终止空闲 Worker。已配置的显式上限需在 4～8。
-过载判定需要 Worker 均已就绪且忙碌，并且仍有排队任务。前端显示 Worker 实际状态时，可另外展示目标容量。
+正式 `DispatchLoop` 已在主线接通动态池，服务端设置 `PV_DYNAMIC_WORKERS=1` 即启用，
+未设置时保持固定四进程。A 继续在结果、退出处理及派发后调用
+`sample_load(scheduler.ready_count(), Clock::now())`，传入尚未派发的图块数。
+2026-12-10 的 B 优化改为 20ms 采样、连续 2 次、200ms 冷却；扩容还需确认积压耗时足以
+抵偿实测启动成本，可一次从 4 增至 8。空闲进程保温 1000ms 后才回收，始终保留至少 4 个，
+不会终止忙碌 Worker。详细参数、适用范围与实测结果见 [动态进程池优化](b-dynamic-pool.md)。
+显式上限仍为 4～8；未指定时按当前 CPU affinity 限制到 4～8。前端应显示实际状态，不能假定每次只增减 1 个。
 
 高优先级优先、同级 FIFO、按图块非抢占、重派时保留原优先级由 A 实现。A 管理唯一的作业和任务状态。
 同一 tile 的 attempt ID 必须递增。三种 ID 均为非零 `uint64_t`。如 A 对外使用字符串 ID，内部须维护稳定映射。

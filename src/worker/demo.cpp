@@ -44,7 +44,7 @@ Options parse(int argc, char** argv) {
             "[--serial|--dynamic] [--workers N] [--jobs N] [--gap-ms N] "
             "[--faults N] [--seed N] [--delay-ms N] [--fault-interval-ms N] "
             "[--scale-max N] [--scale-period-ms N] [--scale-samples N] "
-            "[--scale-cooldown-ms N] [--quiet]");
+            "[--scale-cooldown-ms N] [--scale-idle-ms N] [--scale-min-backlog-ms N] [--quiet]");
     const std::string algorithm = argv[2];
     Options options{argv[1], pv::Operation::gray, argv[3]};
     if (algorithm == "invert") options.operation = pv::Operation::invert;
@@ -72,6 +72,10 @@ Options parse(int argc, char** argv) {
                 options.scaling.period = std::chrono::milliseconds(number(value, 30000));
             else if (flag == "--scale-cooldown-ms")
                 options.scaling.cooldown = std::chrono::milliseconds(number(value, 30000));
+            else if (flag == "--scale-idle-ms")
+                options.scaling.idle_timeout = std::chrono::milliseconds(number(value, 30000));
+            else if (flag == "--scale-min-backlog-ms")
+                options.scaling.minimum_backlog = std::chrono::milliseconds(number(value, 30000));
             else throw std::invalid_argument("unknown option: " + flag);
         }
     }

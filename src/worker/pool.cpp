@@ -1,4 +1,5 @@
 #include "protocol.hpp"
+#include "dynamic_policy.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -7,6 +8,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <spawn.h>
+#include <sched.h>
 #include <stdexcept>
 #include <system_error>
 #include <sys/socket.h>
@@ -79,7 +81,18 @@ struct Child {
     Bytes outgoing;
     std::size_t sent = 0;
     ipc::Reader incoming;
+    Clock::time_point spawned_at = Clock::now();
+    double waiting_ms = 0;
+    Clock::time_point idle_since{};
 };
+
+double milliseconds(Clock::duration duration) {
+    return std::chrono::duration<double, std::milli>(duration).count();
+}
+
+void smooth(double& estimate, double observation) {
+    estimate = estimate > 0 ? 0.75 * estimate + 0.25 * observation : observation;
+}
 
 void signal_child(pid_t pid) {
     if (kill(pid, SIGKILL) == -1 && errno != ESRCH)
@@ -146,6 +159,8 @@ public:
         if (!child.ready && frame.kind == ipc::Kind::ready && frame.attempt == Attempt{} &&
             frame.payload.empty()) {
             child.ready = true;
+            child.idle_since = Clock::now();
+            smooth(startup_ms, milliseconds(child.idle_since - child.spawned_at));
             return;
         }
         if (!child.attempt || !(frame.attempt == *child.attempt) || !child.outgoing.empty())
@@ -154,6 +169,8 @@ public:
         if (image.width != child.width || image.height != child.height || image.channels != child.channels)
             throw std::runtime_error("result shape does not match assignment");
         events.results.push_back({*child.attempt, child.pid, std::move(image)});
+        child.idle_since = Clock::now();
+        smooth(wait_per_tile_ms, child.waiting_ms);
         child.attempt.reset();
     }
 
@@ -188,6 +205,8 @@ public:
     std::size_t idle_samples = 0;
     std::optional<Clock::time_point> last_sample;
     std::optional<Clock::time_point> last_resize;
+    double startup_ms = 0;
+    double wait_per_tile_ms = 0;
 };
 
 WorkerPool::WorkerPool(std::filesystem::path path, std::size_t count, std::chrono::milliseconds delay)
@@ -216,6 +235,7 @@ bool WorkerPool::dispatch(pid_t pid, const TileTask& task) {
         child.height = task.rect.height;
         child.channels = result_channels(task.operation);
         child.attempt = task.attempt;
+        child.waiting_ms = 0;
         return true;
     }
     return false;
@@ -236,9 +256,17 @@ PoolEvents WorkerPool::poll_once(std::chrono::milliseconds timeout) {
         if (child.socket.get() < 0)
             wait = std::min(wait, 25LL);
     }
+    const auto before_poll = Clock::now();
     const auto active = poll(fds.data(), count, static_cast<int>(wait));
+    const auto waited_ms = milliseconds(Clock::now() - before_poll);
     if (active == -1 && errno != EINTR)
         throw os_error("poll workers");
+    // Count time the parent actually waits for already-sent work. Time spent
+    // making tiles or synchronously committing results is a parent bottleneck,
+    // not evidence that more compute workers would help.
+    for (auto& child : impl_->children)
+        if (child.attempt && child.outgoing.empty() && child.socket.get() >= 0)
+            child.waiting_ms += waited_ms;
     for (std::size_t i = 0; active > 0 && i < count; ++i) {
         const auto flags = fds[i].revents;
         if (!flags)
@@ -278,12 +306,17 @@ pid_t WorkerPool::spawn_worker() { return impl_->spawn(); }
 std::size_t WorkerPool::target_count() const noexcept { return impl_->target; }
 
 void WorkerPool::enable_dynamic(DynamicPolicy policy) {
-    if (!policy.maximum)
-        policy.maximum = std::clamp<std::size_t>(std::thread::hardware_concurrency(),
-                                                baseline, maximum_count);
+    if (!policy.maximum) {
+        cpu_set_t cpus;
+        CPU_ZERO(&cpus);
+        const auto available = sched_getaffinity(0, sizeof(cpus), &cpus) == 0
+            ? static_cast<std::size_t>(CPU_COUNT(&cpus)) : std::thread::hardware_concurrency();
+        policy.maximum = std::clamp<std::size_t>(available, baseline, maximum_count);
+    }
     if (impl_->target < baseline || policy.maximum < impl_->target ||
         policy.maximum > maximum_count || !policy.samples || policy.period.count() <= 0 ||
-        policy.cooldown.count() < 0)
+        policy.cooldown.count() < 0 || policy.idle_timeout.count() < 0 ||
+        policy.minimum_backlog.count() < 0)
         throw std::invalid_argument("invalid dynamic worker policy");
     impl_->policy = policy;
     impl_->busy_samples = impl_->idle_samples = 0;
@@ -296,30 +329,54 @@ void WorkerPool::sample_load(std::size_t queued, Clock::time_point now) {
     if (!p.policy || (p.last_sample && now - *p.last_sample < p.policy->period))
         return;
     p.last_sample = now;
-    const auto idle = std::find_if(p.children.rbegin(), p.children.rend(), [](const auto& child) {
-        return child.ready && !child.attempt && child.socket.get() >= 0;
-    });
     const bool stable = p.children.size() == p.target &&
         std::all_of(p.children.begin(), p.children.end(), [](const auto& child) {
             return child.ready && child.socket.get() >= 0;
         });
-    const bool grow = stable && queued && idle == p.children.rend() && p.target < p.policy->maximum;
-    const bool shrink = stable && !queued && idle != p.children.rend() && p.target > baseline;
+    std::size_t busy = 0, cold_idle = 0;
+    double active_wait_ms = 0;
+    for (const auto& child : p.children) {
+        if (child.attempt) {
+            ++busy;
+            active_wait_ms += child.waiting_ms;
+        } else if (child.ready && child.socket.get() >= 0 &&
+                   now - child.idle_since >= p.policy->idle_timeout) {
+            ++cold_idle;
+        }
+    }
+    // Unfinished work supplies a lower bound before the first slow tile returns.
+    // This is unhidden worker/IPC waiting time, not total wall-clock latency.
+    const auto service = std::max(p.wait_per_tile_ms, busy ? active_wait_ms / busy : 0.0);
+    const auto desired = detail::growth_target(p.target, p.policy->maximum, queued,
+        service, p.startup_ms, static_cast<double>(p.policy->minimum_backlog.count()));
+    const bool grow = stable && busy == p.target && desired > p.target;
+    const bool shrink = stable && !queued && cold_idle && p.target > baseline;
     p.busy_samples = grow ? p.busy_samples + (p.busy_samples < p.policy->samples) : 0;
     p.idle_samples = shrink ? p.idle_samples + (p.idle_samples < p.policy->samples) : 0;
     if (p.last_resize && now - *p.last_resize < p.policy->cooldown)
         return;
     if (p.busy_samples == p.policy->samples) {
-        ++p.target;
-        try {
-            p.spawn();
-        } catch (...) {
-            --p.target;
-            throw;
+        // Grow in a bounded batch; rollback only a failed launch, retaining any
+        // workers already created. Failure to optimize must not fail a job.
+        while (p.target < desired) {
+            ++p.target;
+            try {
+                p.spawn();
+            } catch (const std::system_error&) {
+                --p.target;
+                break;
+            }
         }
     } else if (p.idle_samples == p.policy->samples) {
-        p.stop(*idle, ExitReason::scaled_down);
-        --p.target;
+        // Retire only long-idle children, retaining the four-worker floor and
+        // all in-flight attempts. The normal reap path still owns waitpid.
+        for (auto it = p.children.rbegin(); it != p.children.rend() && p.target > baseline; ++it) {
+            if (it->ready && !it->attempt && it->socket.get() >= 0 &&
+                now - it->idle_since >= p.policy->idle_timeout) {
+                p.stop(*it, ExitReason::scaled_down);
+                --p.target;
+            }
+        }
     } else {
         return;
     }
