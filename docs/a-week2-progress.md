@@ -110,3 +110,17 @@ python3 scripts/a_http_load.py build-ab/src/server/pv_server \
 ## 主分支交接
 
 上述 A/B/C/D 集成提交 `3375ea6` 已同时推送到 `feat/a-week1` 和 `main`。主分支对应同一份通过 12 项 CTest 与 126 作业压力验收的源码。后续若 B、C、D 增补第二周故障注入或展示内容，应从该主分支继续合入并重跑相应验收。
+
+## 12 月 10 日：D 的最终故障注入交付
+
+已合入 D 的 `feat/d-week2-final`（`40e6006`）。[独立故障注入脚本](../scripts/d_server_fault_injection.py) 用正式 HTTP 服务、Worker、独立临时磁盘镜像，在 Worker 执行中和部分图块已提交两种阶段强制终止其启动的服务进程。重启后核对已提交图块未重跑、运行中图块的 Attempt ID 递增及中断历史、最终 PNG 与串行参考逐字节一致。[实验说明](d-week2-recovery-experiment.md)与[四轮原始数据](evidence/d-week2/recovery.csv)由 D 提供；两轮各场景的恢复耗时约为 7.1–7.3 秒。
+
+A 在当前集成构建上复测：`d_server_fault_injection` 专项通过，Ubuntu 24.04 WSL2 Release 的整套 CTest **13/13 通过**。这是本机故障注入与恢复的验证；全组统一环境的现场演示仍待执行。此前 126 作业压力结果使用相同的运行时代码，本次新增内容仅为脚本、文档和 CTest 注册。
+
+`feat/a-week1` 与 `main` 已更新至本次集成提交。复现：
+
+```bash
+cmake -S . -B build-ab -DCMAKE_BUILD_TYPE=Release -DPV_BUILD_HTTP_AUTH=ON
+cmake --build build-ab --parallel 1
+ctest --test-dir build-ab --output-on-failure -j1
+```
