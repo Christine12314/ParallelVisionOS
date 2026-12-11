@@ -153,6 +153,26 @@
     }
 
     function bind() {
+        $("admin-jobs-toggle").addEventListener("click", () => {
+            const content = $("admin-jobs-content");
+            content.hidden = !content.hidden;
+            const expanded = !content.hidden;
+            $("admin-jobs-toggle").setAttribute("aria-expanded", String(expanded));
+            $("admin-jobs-toggle").textContent = expanded
+                ? "收起作业列表"
+                : "展开作业列表";
+        });
+
+        $("admin-history-toggle").addEventListener("click", () => {
+            const content = $("admin-history-content");
+            content.hidden = !content.hidden;
+            const expanded = !content.hidden;
+            $("admin-history-toggle").setAttribute("aria-expanded", String(expanded));
+            $("admin-history-toggle").textContent = expanded
+                ? "收起历史与故障事件"
+                : "展开历史与故障事件";
+        });
+
         $("worker-list").addEventListener("click", async event => {
             const button = event.target.closest("[data-pid]");
             if (!button || button.disabled) return;
@@ -181,6 +201,12 @@
 
     function reset() {
         lastHistoryRefresh = 0;
+        $("admin-jobs-content").hidden = true;
+        $("admin-jobs-toggle").setAttribute("aria-expanded", "false");
+        $("admin-jobs-toggle").textContent = "展开作业列表";
+        $("admin-history-content").hidden = true;
+        $("admin-history-toggle").setAttribute("aria-expanded", "false");
+        $("admin-history-toggle").textContent = "展开历史与故障事件";
         render({});
         $("admin-history").replaceChildren();
         $("admin-message").textContent = "";

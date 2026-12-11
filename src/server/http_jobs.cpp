@@ -85,6 +85,17 @@ json attempt_ref(Attempt attempt) {
 ServerView make_view(const Scheduler& scheduler, const std::vector<WorkerState>& workers,
                      const std::map<std::uint64_t, std::string>& owners, Clock::time_point start) {
     ServerView view{{}, json::array(), json::array()};
+    const auto steady_now = Clock::now();
+    const auto system_now = std::chrono::system_clock::now();
+    const auto epoch_ms = [steady_now, system_now](Clock::time_point value) {
+        const auto translated = system_now +
+            std::chrono::duration_cast<std::chrono::system_clock::duration>(
+                value - steady_now
+            );
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            translated.time_since_epoch()
+        ).count();
+    };
     const auto offset = [start](Clock::time_point value) {
         return std::chrono::duration_cast<std::chrono::milliseconds>(value - start).count();
     };
@@ -106,6 +117,9 @@ ServerView make_view(const Scheduler& scheduler, const std::vector<WorkerState>&
                 entry["enqueued_ms"] = offset(record.enqueued);
                 entry["dispatched_ms"] = offset(record.dispatched);
                 entry["ended_ms"] = record.ended ? json(offset(*record.ended)) : json(nullptr);
+                entry["dispatched_epoch_ms"] = epoch_ms(record.dispatched);
+                entry["ended_epoch_ms"] = record.ended
+                    ? json(epoch_ms(*record.ended)) : json(nullptr);
                 entry["outcome"] = record.outcome;
                 attempts.push_back(std::move(entry));
             }

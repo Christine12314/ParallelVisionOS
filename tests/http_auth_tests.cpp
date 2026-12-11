@@ -69,6 +69,9 @@ int main() {
         expected(first.Get("/api/jobs/1/tiles/2/history", one), 404);
         const auto history = expected(first.Get("/api/jobs/1/tiles/1/history", one), 200).at("attempts");
         check(history.size() == 1 && history[0].at("pid") == 123, "attempt history does not reflect scheduler");
+        check(history[0].at("dispatched_epoch_ms").is_number_integer() &&
+                  history[0].at("ended_epoch_ms").is_null(),
+              "live history lacks absolute dispatch/end timestamps");
         expected(first.Get("/api/admin/state", one), 403);
         const auto state = expected(first.Get("/api/admin/state", admin), 200);
         check(state.at("jobs").size() == 2 && state.at("queue")[0].at("job_id") == "2",
