@@ -30,6 +30,8 @@ public:
     bool terminate_worker(pid_t pid) { return pool_.terminate_worker(pid); }
     pid_t spawn_worker() { return pool_.spawn_worker(); }
     std::size_t target_count() const { return pool_.target_count(); }
+    const auto& pool_size_history() const { return pool_.size_history(); }
+    bool dynamic_workers_enabled() const { return pool_.dynamic_enabled(); }
     void enable_dynamic_workers(DynamicPolicy policy = {}) { pool_.enable_dynamic(policy); }
 
 private:

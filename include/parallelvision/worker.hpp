@@ -73,6 +73,14 @@ struct WorkerExit {
     int wait_status; // raw waitpid status
 };
 
+struct PoolSizeChange {
+    Clock::time_point time;
+    std::size_t current;
+    std::size_t target;
+    const char* reason;
+    std::size_t queued_tiles;
+};
+
 struct PoolEvents {
     std::vector<TileResult> results;
     std::vector<WorkerExit> exits;
@@ -102,6 +110,8 @@ public:
     bool terminate_worker(pid_t pid); // registered busy workers only
     pid_t spawn_worker(); // explicit replacement by the recovery controller
     std::size_t target_count() const noexcept;
+    const std::vector<PoolSizeChange>& size_history() const noexcept;
+    bool dynamic_enabled() const noexcept;
     void enable_dynamic(DynamicPolicy policy = {});
     void sample_load(std::size_t queued_tiles, Clock::time_point now = Clock::now());
 

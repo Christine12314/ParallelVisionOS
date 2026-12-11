@@ -248,11 +248,26 @@ with tempfile.TemporaryDirectory(prefix="pv-week1-") as directory:
         one = login(request, "user1", "test-one")
         admin = login(request, "admin", "test-admin")
         dynamic_job = upload(request, one, image, "gray", "normal")["job_id"]
-        peak = eventually(lambda: (count if (count := len(request(
-            "/api/admin/state", token=admin)["workers"])) > 4 else None))
+        def expanded():
+            state = request("/api/admin/state", token=admin)
+            return state if state["pool"]["current"] > 4 else None
+
+        state = eventually(expanded)
+        peak = state["pool"]["current"]
+        assert state["pool"]["dynamic"] and peak == len(state["workers"])
+        assert request(f"/api/jobs/{dynamic_job}", token=one)["worker_count"] >= peak
+        growth = next(item for item in state["pool"]["changes"]
+                      if item["reason"] == "sustained_backlog")
+        assert growth["target"] == peak and growth["queued_tiles"] >= 4
         eventually(lambda: request(f"/api/jobs/{dynamic_job}", token=one)["result_ready"])
         assert request(f"/api/jobs/{dynamic_job}/download", token=one, raw=True) == references["gray"]
         eventually(lambda: len(request("/api/admin/state", token=admin)["workers"]) == 4)
+        pool = request("/api/admin/state", token=admin)["pool"]
+        shrink = next(item for item in pool["changes"] if item["reason"] == "idle_timeout")
+        assert pool["target"] == pool["current"] == 4
+        assert shrink["epoch_ms"] > growth["epoch_ms"] and shrink["queued_tiles"] == 0
+        assert any(item["reason"] == "scaled_down_reaped" for item in pool["changes"])
+        assert request(f"/api/jobs/{dynamic_job}", token=one)["worker_count"] == 4
         print("dynamic_server:", json.dumps({"peak_workers": peak, "idle_workers": 4}))
 
     for policy, take_short in (("fcfs", False), ("sjf", True)):
@@ -294,10 +309,60 @@ with tempfile.TemporaryDirectory(prefix="pv-week1-") as directory:
 
         queue = eventually(high_is_queued)
         assert queue[0]["job_id"] == normal, queue
+        assert request("/api/admin/state", token=admin)["scheduling"] == {
+            "policy": "aging", "aging_after_ms": 100}
+        assert queue[0]["original_priority"] == "normal" and queue[0]["wait_ms"] >= 100
+        assert queue[0]["effective_priority"] == "high" and queue[0]["promoted"]
+        high_entry = next(item for item in queue if item["job_id"] == high)
+        assert high_entry["original_priority"] == high_entry["effective_priority"] == "high"
+        assert not high_entry["promoted"]
         for job in (normal, high):
             eventually(lambda: request(f"/api/jobs/{job}", token=one)["result_ready"])
         print(f"server_policy: aging old_normal={normal} later_high={high} "
               f"aged_queue_head={queue[0]['job_id']}")
+
+    auto_disk = path / "auto-fault.img"
+    subprocess.run([mkfs, str(auto_disk), "16", "256"], check=True)
+    with service(auto_disk, PV_WORKER_DELAY_MS="300") as (request, _):
+        one = login(request, "user1", "test-one")
+        admin = login(request, "admin", "test-admin")
+        route = "/api/admin/fault-injection"
+
+        def admin_state():
+            return request("/api/admin/state", token=admin)
+
+        assert admin_state()["fault_injection"] == {"enabled": False, "count": 0, "injections": []}
+        request(route, 401, data=b'{"enabled":true}')
+        request(route, 403, one, b'{"enabled":true}')
+        request(route, 400, admin, b'{"enabled":"true"}')
+        assert not admin_state()["fault_injection"]["enabled"]
+
+        assert request(route, 200, admin, b'{"enabled":true}')["enabled"]
+        affected = upload(request, one, image, "gray", "normal")["job_id"]
+        affected_path = f"/api/jobs/{affected}"
+        eventually(lambda: request(affected_path, token=one)["result_ready"])
+        state = admin_state()
+        faults = state["fault_injection"]
+        assert faults["count"] == 1 and faults["enabled"]
+        fault, = faults["injections"]
+        assert fault["job_id"] == affected and fault["detection"] == "worker_exit_requeued"
+        assert fault["failed_attempt"] == "1"
+        assert fault["redispatched_attempt"] == fault["recovered_attempt"] == "2"
+        assert fault["verification"] == "matched"
+        assert fault["injected_epoch_ms"] <= fault["detected_epoch_ms"] <= (
+            fault["redispatched_epoch_ms"]) <= fault["recovered_epoch_ms"]
+        assert fault["recovery_ms"] > 0
+        assert fault["pid"] not in {worker["pid"] for worker in state["workers"]}
+        history = request(affected_path + "/tiles/history", token=one)["history"]
+        failed, recovered = history[int(fault["tile_id"]) - 1]
+        assert failed["outcome"] == "terminated" and failed["pid"] == fault["pid"]
+        assert recovered["outcome"] == "committed" and recovered["pid"] == fault["redispatched_pid"]
+        assert request(affected_path + "/download", token=one, raw=True) == references["gray"]
+        assert not request(route, 200, admin, b'{"enabled":false}')["enabled"]
+        unaffected = upload(request, one, image, "blur", "normal")["job_id"]
+        eventually(lambda: request(f"/api/jobs/{unaffected}", token=one)["result_ready"])
+        assert admin_state()["fault_injection"]["count"] == 1
+        print("auto_fault:", json.dumps(fault))
 
     small = path / "small.img"
     subprocess.run([mkfs, str(small), "1", "64"], check=True)

@@ -91,24 +91,13 @@
                                     <span class="timeline-tick"></span>
                                 </div>
                             </div>
-                            <div id="worker-timeline-rows">
-                                <div class="timeline-worker-row" data-lane="0">
-                                    <span class="timeline-worker-label">Worker 1</span>
+                            <div id="worker-timeline-rows"></div>
+                            <template id="timeline-row-template">
+                                <div class="timeline-worker-row">
+                                    <span class="timeline-worker-label"></span>
                                     <div class="timeline-track"></div>
                                 </div>
-                                <div class="timeline-worker-row" data-lane="1">
-                                    <span class="timeline-worker-label">Worker 2</span>
-                                    <div class="timeline-track"></div>
-                                </div>
-                                <div class="timeline-worker-row" data-lane="2">
-                                    <span class="timeline-worker-label">Worker 3</span>
-                                    <div class="timeline-track"></div>
-                                </div>
-                                <div class="timeline-worker-row" data-lane="3">
-                                    <span class="timeline-worker-label">Worker 4</span>
-                                    <div class="timeline-track"></div>
-                                </div>
-                            </div>
+                            </template>
                             <div class="timeline-legend" aria-label="时间轴状态图例">
                                 <span><i class="legend-running"></i>运行中</span>
                                 <span><i class="legend-committed"></i>已完成</span>
@@ -191,6 +180,15 @@
 
                 <div class="panel">
                     <h2>Worker 进程监控</h2>
+                    <div class="admin-monitor-row">
+                        <p id="pool-summary"></p>
+                        <ul class="pool-legend" aria-label="曲线图例">
+                            <li><span class="pool-line"></span>实际 Worker</li>
+                            <li><span class="pool-line pool-line-target"></span>目标 Worker</li>
+                        </ul>
+                    </div>
+                    <canvas id="pool-chart" width="760" height="160" role="img"
+                        aria-label="Worker 实际数量与目标数量的阶梯图"></canvas>
                     <div class="table-wrap">
                         <table>
                             <thead>
@@ -204,9 +202,13 @@
                             <tbody id="worker-list"></tbody>
                         </table>
                     </div>
+                    <details class="pool-events-details">
+                        <summary>最近的容量变化</summary>
+                        <div id="pool-events"></div>
+                    </details>
                 </div>
 
-                <div class="panel">
+                <div class="panel admin-compact">
                     <h2>作业与调度队列</h2>
                     <div class="jobs-heading">
                         <h3>作业列表</h3>
@@ -235,23 +237,44 @@
                         </div>
                     </div>
 
-                    <h3>等待队列</h3>
-                    <div id="queue-list"></div>
+                    <div class="admin-monitor-row queue-summary">
+                        <h3>等待队列</h3>
+                        <p id="schedule-policy"></p>
+                        <span>等待 <strong id="queue-waiting">0</strong> 块</span>
+                        <span>已提升 <strong id="queue-promoted">0</strong> 块</span>
+                    </div>
+                    <p id="queue-empty" class="admin-empty" hidden>暂无等待图块</p>
+                    <div id="queue-table" class="table-wrap">
+                        <table>
+                            <thead><tr>
+                                <th>顺序</th><th>作业 / 图块 / Attempt</th><th>已等待</th>
+                                <th>原始优先级</th><th>有效优先级</th><th>Aging</th>
+                            </tr></thead>
+                            <tbody id="queue-list"></tbody>
+                        </table>
+                    </div>
+                    <details id="admin-execution-history" class="execution-history-details">
+                        <summary>图块执行历史</summary>
+                        <div id="admin-history"></div>
+                    </details>
                 </div>
 
-                <div class="panel">
-                    <div class="jobs-heading">
-                        <h2>执行历史与故障事件</h2>
-                        <button
-                            id="admin-history-toggle"
-                            class="secondary"
-                            type="button"
-                            aria-expanded="false"
-                            aria-controls="admin-history-content"
-                        >展开历史与故障事件</button>
+                <div class="panel admin-compact">
+                    <div class="admin-monitor-row recovery-toolbar">
+                        <h2>故障恢复</h2>
+                        <label title="每个作业最多终止一次正在执行首次 Attempt 的 Worker">
+                            <input id="auto-fault" type="checkbox" disabled> 自动故障注入
+                        </label>
+                        <span id="fault-state" class="monitor-badge">—</span>
+                        <span id="fault-count"></span>
+                        <button id="admin-history-toggle" class="secondary" type="button"
+                            aria-expanded="false" aria-controls="admin-history-content">展开详情</button>
                     </div>
                     <div id="admin-history-content" hidden>
-                        <div id="admin-history"></div>
+                        <h3>自动故障注入</h3>
+                        <div id="fault-injections"></div>
+                        <h3>管理员手动终止</h3>
+                        <div id="manual-terminations"></div>
                         <h3>恢复事件</h3>
                         <div id="admin-recovery-events"></div>
                     </div>

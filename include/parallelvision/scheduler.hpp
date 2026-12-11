@@ -37,6 +37,13 @@ struct ScheduledJob {
     std::string failure;
 };
 
+struct WaitingTile {
+    Attempt attempt;
+    std::chrono::milliseconds waited;
+    Priority original_priority;
+    Priority effective_priority;
+};
+
 struct RecoveredTile {
     bool committed;
     std::uint64_t last_attempt;
@@ -63,6 +70,9 @@ public:
     bool retry(Attempt id, pid_t pid, Clock::time_point now, std::string reason);
 
     const std::map<std::uint64_t, ScheduledJob>& jobs() const { return jobs_; }
+    Policy policy() const { return policy_; }
+    auto aging_after() const { return aging_after_; }
+    std::vector<WaitingTile> waiting_tiles(Clock::time_point now) const;
     std::vector<Attempt> ready_order(Clock::time_point now) const;
     std::size_t ready_count() const { return high_.size() + normal_.size(); }
 
@@ -78,6 +88,8 @@ private:
     ScheduledTile* find(Attempt id);
     void insert_ready_job(std::uint64_t id, ScheduledJob job, Clock::time_point now);
     void enqueue(std::uint64_t job, std::uint64_t tile, Clock::time_point now);
+    Priority effective_priority(const Ready& entry, Clock::time_point now) const;
+    std::vector<const Ready*> ordered_entries(Clock::time_point now) const;
     bool before(const Ready& left, const Ready& right, Clock::time_point now) const;
     const Ready* front(Clock::time_point now) const;
     Attempt candidate(const Ready& entry) const;

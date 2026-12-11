@@ -498,3 +498,202 @@ footer {
         flex-direction: column;
     }
 }
+
+#pool-chart {
+    display: block;
+    width: 100%;
+    max-width: 760px;
+    height: auto;
+}
+
+.pool-events-details,
+.execution-history-details {
+    margin-top: 12px;
+}
+
+.pool-events-details > summary,
+.execution-history-details > summary {
+    cursor: pointer;
+}
+
+.aging-promoted {
+    color: #8a4b08;
+    background: #fff0cd;
+    border-radius: 4px;
+    padding: 2px 6px;
+}
+
+#auto-fault {
+    width: auto;
+    margin: 0 6px 0 0;
+    vertical-align: middle;
+}
+
+.admin-monitor-row,
+.pool-legend {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 14px;
+}
+
+.admin-monitor-row > :where(h2, h3, p, label) {
+    margin: 0;
+}
+
+.admin-monitor-row > button.secondary {
+    margin-top: 0;
+}
+
+.pool-legend {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    font-size: 13px;
+    color: #52627a;
+}
+
+.pool-legend li {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.pool-line {
+    width: 22px;
+    border-top: 3px solid #4385d6;
+}
+
+.pool-line-target {
+    border-top: 2px dashed #aa631a;
+}
+
+.admin-empty {
+    margin: 6px 0;
+    color: #52627a;
+    font-size: 13px;
+}
+
+.admin-compact {
+    padding: 14px 16px;
+    margin-bottom: 14px;
+}
+
+.admin-compact h2 {
+    margin-bottom: 6px;
+}
+
+.admin-compact .jobs-heading button {
+    margin-top: 0;
+}
+
+.admin-compact table {
+    margin-top: 6px;
+}
+
+.admin-compact :is(th, td) {
+    padding: 7px 9px;
+}
+
+#queue-table table {
+    min-width: 560px;
+}
+
+.queue-summary {
+    margin-top: 8px;
+    font-size: 13px;
+    color: #52627a;
+}
+
+.queue-summary h3 {
+    color: #263247;
+}
+
+.aging-promoted-row {
+    background: #fff8e6;
+}
+
+.monitor-badge {
+    display: inline-block;
+    padding: 2px 7px;
+    border-radius: 4px;
+    background: #e9edf3;
+    color: #52627a;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.resize-sustained_backlog,
+.fault-enabled {
+    color: #256746;
+    background: #e1f3e8;
+}
+
+.resize-idle_timeout {
+    color: #8a4b08;
+    background: #fff0cd;
+}
+
+.recovery-toolbar h2 {
+    margin: 0;
+}
+
+.recovery-toolbar button {
+    margin-left: auto;
+}
+
+#admin-history-content h3 {
+    margin: 14px 0 6px;
+}
+
+.fault-timeline {
+    list-style: none;
+    margin: 8px 0 0 4px;
+    padding: 0 0 0 13px;
+    border-left: 2px solid #dce4ef;
+}
+
+.fault-timeline li {
+    position: relative;
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 2px 9px;
+    min-width: 0;
+    padding: 3px 0;
+    color: #52627a;
+    overflow-wrap: anywhere;
+}
+
+.fault-timeline li::before {
+    content: "";
+    position: absolute;
+    left: -18px;
+    top: 8px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #dce4ef;
+}
+
+.fault-timeline .fault-observed::before {
+    background: #2457a7;
+}
+
+.fault-timeline time {
+    font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 520px) {
+    .admin-compact {
+        padding: 12px;
+    }
+
+    .recovery-toolbar h2 {
+        flex-basis: 100%;
+    }
+
+    .recovery-toolbar button {
+        margin-left: 0;
+    }
+}

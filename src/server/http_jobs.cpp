@@ -84,7 +84,12 @@ json attempt_ref(Attempt attempt) {
 
 ServerView make_view(const Scheduler& scheduler, const std::vector<WorkerState>& workers,
                      const std::map<std::uint64_t, std::string>& owners, Clock::time_point start) {
-    ServerView view{{}, json::array(), json::array()};
+    ServerView view;
+    view.queue = json::array();
+    view.workers = json::array();
+    constexpr const char* policy_names[] = {"priority", "fcfs", "sjf", "aging"};
+    view.scheduling = {{"policy", policy_names[static_cast<int>(scheduler.policy())]},
+                       {"aging_after_ms", scheduler.aging_after().count()}};
     const auto steady_now = Clock::now();
     const auto system_now = std::chrono::system_clock::now();
     const auto epoch_ms = [steady_now, system_now](Clock::time_point value) {
@@ -127,8 +132,21 @@ ServerView make_view(const Scheduler& scheduler, const std::vector<WorkerState>&
         }
         view.jobs.emplace(id, std::move(item));
     }
-    for (const auto attempt : scheduler.ready_order(Clock::now()))
-        view.queue.push_back(attempt_ref(attempt));
+    const auto priority_name = [](Priority priority) {
+        return priority == Priority::high ? "high" : "normal";
+    };
+    for (const auto& waiting : scheduler.waiting_tiles(steady_now)) {
+        auto entry = attempt_ref(waiting.attempt);
+        entry["wait_ms"] = waiting.waited.count();
+        entry["original_priority"] = priority_name(waiting.original_priority);
+        entry["effective_priority"] = priority_name(waiting.effective_priority);
+        const auto policy = scheduler.policy();
+        const bool uses_priority = policy == Policy::aging || policy == Policy::priority;
+        if (!uses_priority)
+            entry["effective_priority"] = nullptr;
+        entry["promoted"] = waiting.original_priority != waiting.effective_priority;
+        view.queue.push_back(std::move(entry));
+    }
     for (const auto& worker : workers)
         view.workers.push_back({{"pid", worker.pid}, {"ready", worker.ready},
             {"stopping", worker.stopping},
@@ -137,7 +155,8 @@ ServerView make_view(const Scheduler& scheduler, const std::vector<WorkerState>&
 }
 
 void register_jobs(httplib::Server& server, Sessions& sessions, Snapshot snapshot,
-                   std::function<Termination(pid_t)> terminate, SubmitJob submit, ReadJob read) {
+                   std::function<Termination(pid_t)> terminate, SubmitJob submit, ReadJob read,
+                   std::function<bool(bool)> set_auto_fault) {
     const auto admin = [&sessions](const auto& req, auto& res) {
         const auto identity = authenticate_request(sessions, req, res);
         if (!identity)
@@ -182,6 +201,11 @@ void register_jobs(httplib::Server& server, Sessions& sessions, Snapshot snapsho
     };
     server.Get(R"(/api/jobs/([^/]+))", [job_route](const auto& req, auto& res) {
         job_route(req, res, [&](const JobView& job, auto) { reply(res, 200, job.detail); });
+    });
+    server.Get(R"(/api/jobs/([^/]+)/tiles/history)", [job_route](const auto& req, auto& res) {
+        job_route(req, res, [&](const JobView& job, auto) {
+            reply(res, 200, {{"history", job.history}});
+        });
     });
     server.Get(R"(/api/jobs/([^/]+)/tiles/([^/]+)/history)", [job_route](const auto& req, auto& res) {
         job_route(req, res, [&](const JobView& job, auto) {
@@ -250,7 +274,25 @@ void register_jobs(httplib::Server& server, Sessions& sessions, Snapshot snapsho
             job["owner"] = item.owner;
             jobs.push_back(std::move(job));
         }
-        reply(res, 200, {{"jobs", jobs}, {"queue", view->queue}, {"workers", view->workers}, {"events", view->events}});
+        reply(res, 200, {{"jobs", jobs}, {"queue", view->queue}, {"workers", view->workers},
+                         {"events", view->events}, {"scheduling", view->scheduling},
+                         {"pool", view->pool}, {"fault_injection", view->fault_injection}});
+    });
+    server.Post("/api/admin/fault-injection", [admin, set_auto_fault](const auto& req, auto& res) {
+        if (!admin(req, res))
+            return;
+        const auto body = json::parse(req.body, nullptr, false);
+        if (!body.is_object() || body.size() != 1 || !body.contains("enabled") ||
+            !body["enabled"].is_boolean()) {
+            error(res, 400, "invalid_fault_injection_setting");
+            return;
+        }
+        const auto enabled = body["enabled"].template get<bool>();
+        if (!set_auto_fault || !set_auto_fault(enabled)) {
+            error(res, 503, "scheduler_unavailable");
+            return;
+        }
+        reply(res, 200, {{"enabled", enabled}});
     });
     server.Post(R"(/api/admin/workers/([^/]+)/terminate)", [admin, terminate](const auto& req, auto& res) {
         if (!admin(req, res))

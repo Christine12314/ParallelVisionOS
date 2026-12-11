@@ -107,6 +107,7 @@ public:
         if (!count || count > maximum_count || delay.count() < 0 || delay.count() > 30000)
             throw std::invalid_argument("worker count or demo delay out of range");
         children.reserve(maximum_count);
+        size_history.reserve(120);
     }
     ~Impl() {
         for (auto& child : children) {
@@ -174,6 +175,12 @@ public:
         child.attempt.reset();
     }
 
+    void record_size(const char* reason, std::size_t queued = 0) {
+        if (size_history.size() == size_history.capacity())
+            size_history.erase(size_history.begin());
+        size_history.push_back({Clock::now(), children.size(), target, reason, queued});
+    }
+
     void reap(PoolEvents& events) {
         for (auto it = children.begin(); it != children.end();) {
             if (it->socket.get() >= 0) {
@@ -192,11 +199,14 @@ public:
                 continue;
             }
             events.exits.push_back({it->pid, it->attempt, it->exit_reason, status});
+            const auto reason = it->exit_reason;
             it = children.erase(it);
+            record_size(reason == ExitReason::scaled_down ? "scaled_down_reaped" : "worker_reaped");
         }
     }
 
     std::vector<Child> children;
+    std::vector<PoolSizeChange> size_history;
     std::filesystem::path::string_type executable;
     std::size_t target;
     std::string delay_arg;
@@ -213,6 +223,7 @@ WorkerPool::WorkerPool(std::filesystem::path path, std::size_t count, std::chron
     : impl_(std::make_unique<Impl>(std::move(path), count, delay)) {
     for (std::size_t i = 0; i < count; ++i)
         impl_->spawn();
+    impl_->record_size("initial");
 }
 
 WorkerPool::~WorkerPool() = default;
@@ -302,7 +313,15 @@ bool WorkerPool::terminate_worker(pid_t pid) {
     return false;
 }
 
-pid_t WorkerPool::spawn_worker() { return impl_->spawn(); }
+pid_t WorkerPool::spawn_worker() {
+    const auto pid = impl_->spawn();
+    impl_->record_size("replacement_spawned");
+    return pid;
+}
+const std::vector<PoolSizeChange>& WorkerPool::size_history() const noexcept {
+    return impl_->size_history;
+}
+bool WorkerPool::dynamic_enabled() const noexcept { return impl_->policy.has_value(); }
 std::size_t WorkerPool::target_count() const noexcept { return impl_->target; }
 
 void WorkerPool::enable_dynamic(DynamicPolicy policy) {
@@ -355,6 +374,7 @@ void WorkerPool::sample_load(std::size_t queued, Clock::time_point now) {
     p.idle_samples = shrink ? p.idle_samples + (p.idle_samples < p.policy->samples) : 0;
     if (p.last_resize && now - *p.last_resize < p.policy->cooldown)
         return;
+    const auto previous_target = p.target;
     if (p.busy_samples == p.policy->samples) {
         // Grow in a bounded batch; rollback only a failed launch, retaining any
         // workers already created. Failure to optimize must not fail a job.
@@ -382,5 +402,7 @@ void WorkerPool::sample_load(std::size_t queued, Clock::time_point now) {
     }
     p.busy_samples = p.idle_samples = 0;
     p.last_resize = now;
+    if (p.target != previous_target)
+        p.record_size(p.target > previous_target ? "sustained_backlog" : "idle_timeout", queued);
 }
 } // namespace pv

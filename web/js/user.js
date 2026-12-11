@@ -7,6 +7,7 @@
     let historyRefreshInProgress = false;
     let lastHistoryRefresh = 0;
     let timelineRecords = [];
+    let timelineWorkerCount = 0;
     let timelineSignature = "";
     let activeWorkerByTile = new Map();
     let canvasTiles = [];
@@ -117,9 +118,14 @@
             }));
             if (selectedJobId !== jobId || PVApi.session.token !== token) return;
             drawTiles(tiles.map(tile => ({...tile, bitmap: previews.get(tile.tile_id)})));
-            updateTimeline();
+            if (timelineWorkerCount !== job.worker_count) {
+                timelineWorkerCount = job.worker_count ?? 0;
+                renderTimelineRecords();
+            } else {
+                updateTimeline();
+            }
             if (Date.now() - lastHistoryRefresh >= 2000)
-                refreshHistory(jobId, job.tiles || []);
+                refreshHistory(jobId);
 
             $("download-btn").disabled = job.result_ready !== true;
             message("download-message", job.error ? `作业未完成：${job.error}` : "");
@@ -131,7 +137,7 @@
         }
     }
 
-    async function refreshHistory(jobId, tiles) {
+    async function refreshHistory(jobId) {
         if (historyRefreshInProgress ||
             Date.now() - lastHistoryRefresh < 2000) return;
 
@@ -139,22 +145,13 @@
         const token = PVApi.session.token;
         lastHistoryRefresh = Date.now();
         try {
-            const histories = await Promise.all(
-                tiles.map(async tile => {
-                    try {
-                        const result = await PVApi.request(
-                            `/api/jobs/${encodeURIComponent(jobId)}/tiles/${encodeURIComponent(tile.tile_id)}/history`
-                        );
-
-                        return {
-                            tileId: tile.tile_id,
-                            attempts: result.attempts || []
-                        };
-                    } catch {
-                        return { tileId: tile.tile_id, attempts: [] };
-                    }
-                })
+            const data = await PVApi.request(
+                `/api/jobs/${encodeURIComponent(jobId)}/tiles/history`
             );
+            const histories = data.history.map((attempts, index) => ({
+                tileId: String(index + 1),
+                attempts
+            }));
 
             if (jobId !== selectedJobId || token !== PVApi.session.token) return;
             timelineRecords = histories.flatMap(item =>
@@ -178,6 +175,8 @@
                     `).join("") || "<div>暂无执行记录</div>"}
                 </div>
             `).join("");
+        } catch {
+            // Keep the last timeline until the next successful poll.
         } finally {
             historyRefreshInProgress = false;
         }
@@ -187,11 +186,8 @@
         timelineRecords = [];
         timelineSignature = "";
         activeWorkerByTile.clear();
-        for (const row of $("worker-timeline-rows").children) {
-            row.querySelector(".timeline-worker-label").textContent =
-                `Worker ${Number(row.dataset.lane) + 1}`;
-            row.querySelector(".timeline-track").replaceChildren();
-        }
+        timelineWorkerCount = 0;
+        $("worker-timeline-rows").replaceChildren();
         for (const tick of $("timeline-ruler").children)
             tick.textContent = "";
         $("timeline-message").textContent = "";
@@ -238,8 +234,8 @@
                 Number(left.attempt.attempt_id) - Number(right.attempt.attempt_id)
             );
 
-        const laneEnds = Array(4).fill(Number.NEGATIVE_INFINITY);
-        const lanePids = Array.from({length: 4}, () => []);
+        const laneEnds = Array(timelineWorkerCount).fill(Number.NEGATIVE_INFINITY);
+        const lanePids = Array.from({length: timelineWorkerCount}, () => []);
         const pidLanes = new Map();
         for (const record of records) {
             const pid = String(record.attempt.pid);
@@ -255,8 +251,10 @@
             }
             if (lane < 0)
                 lane = laneEnds.findIndex(end => end <= record.visibleStart);
-            if (lane < 0)
-                lane = laneEnds.indexOf(Math.min(...laneEnds));
+            if (lane < 0) {
+                lane = laneEnds.length;
+                lanePids.push([]);
+            }
             record.lane = lane;
             laneEnds[lane] = record.end === null
                 ? Number.POSITIVE_INFINITY : record.end;
@@ -285,15 +283,17 @@
             record.status,
             record.lane
         ].join(":")).join("|");
-        for (let lane = 0; lane < 4; lane++) {
-            const row = $("worker-timeline-rows").children[lane];
-            const label = row.querySelector(".timeline-worker-label");
-            label.textContent = `Worker ${lane + 1}`;
-            label.removeAttribute("title");
+        const rows = $("worker-timeline-rows");
+        while (rows.children.length < laneEnds.length) {
+            const row = $("timeline-row-template").content.firstElementChild.cloneNode(true);
+            const lane = rows.children.length;
+            row.dataset.lane = String(lane);
+            row.querySelector(".timeline-worker-label").textContent = `Worker ${lane + 1}`;
+            rows.append(row);
         }
 
         if (signature !== timelineSignature) {
-            const lanes = Array.from({length: 4}, () => []);
+            const lanes = Array.from({length: laneEnds.length}, () => []);
             for (const record of records)
                 lanes[record.lane].push(record);
 
@@ -303,7 +303,7 @@
                 ).map(bar => [bar.dataset.key, bar])
             );
             const retainedKeys = new Set();
-            for (let lane = 0; lane < 4; lane++) {
+            for (let lane = 0; lane < lanes.length; lane++) {
                 const track = $("worker-timeline-rows").children[lane]
                     .querySelector(".timeline-track");
                 let position = track.firstElementChild;
@@ -338,6 +338,8 @@
             }
             timelineSignature = signature;
         }
+        while (rows.children.length > laneEnds.length)
+            rows.lastElementChild.remove();
         $("timeline-message").textContent = records.length
             ? "显示最近 8 秒的实际任务区间；图块执行历史保留完整记录。"
             : "最近 8 秒内暂无 Worker 执行记录。";
