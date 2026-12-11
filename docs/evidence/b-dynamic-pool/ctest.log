@@ -1,0 +1,36 @@
+[OUTPUT] 
+Internal ctest changing into directory: /mnt/e/ParallelVisionOS/build-review-dec10
+
+[HANDLER_OUTPUT] 
+Test project /mnt/e/ParallelVisionOS/build-review-dec10
+
+      Start  1: week1_http_e2e
+ 1/13 Test  #1: week1_http_e2e ...................   Passed   63.29 sec
+      Start  2: worker_integration
+ 2/13 Test  #2: worker_integration ...............   Passed    2.53 sec
+      Start  3: offline_image_backup
+ 3/13 Test  #3: offline_image_backup .............   Passed    2.31 sec
+      Start  4: worker_experiment_smoke
+ 4/13 Test  #4: worker_experiment_smoke ..........   Passed    2.45 sec
+      Start  5: a_scheduler
+ 5/13 Test  #5: a_scheduler ......................   Passed    0.38 sec
+      Start  6: d_recovery
+ 6/13 Test  #6: d_recovery .......................   Passed    1.30 sec
+      Start  7: a_http_auth
+ 7/13 Test  #7: a_http_auth ......................   Passed    0.10 sec
+      Start  8: storage_acceptance
+ 8/13 Test  #8: storage_acceptance ...............   Passed   15.32 sec
+      Start  9: storage_crash_recovery
+ 9/13 Test  #9: storage_crash_recovery ...........   Passed    0.91 sec
+      Start 10: abc_storage_integration
+10/13 Test #10: abc_storage_integration ..........   Passed    5.04 sec
+      Start 11: bc_real_disk_backup
+11/13 Test #11: bc_real_disk_backup ..............   Passed    1.76 sec
+      Start 12: d_restart_recovery
+12/13 Test #12: d_restart_recovery ...............   Passed    1.59 sec
+      Start 13: d_server_fault_injection
+13/13 Test #13: d_server_fault_injection .........   Passed   18.88 sec
+
+100% tests passed, 0 tests failed out of 13
+
+Total Test time (real) = 117.05 sec

@@ -106,6 +106,20 @@ int bounded_number(std::string_view input, int min, int max, const char* label) 
     return number;
 }
 
+struct FaultInjection {
+    Attempt failed;
+    pid_t pid;
+    Clock::time_point injected;
+    std::optional<Clock::time_point> detected;
+    std::optional<Attempt> redispatched;
+    std::optional<Clock::time_point> dispatched;
+    std::optional<pid_t> replacement_pid;
+    std::optional<Attempt> recovered;
+    std::optional<Clock::time_point> committed;
+    std::string detection;
+    std::string verification = "pending";
+};
+
 class JobService {
 public:
     JobService(DispatchLoop& loop, oslab::fs::FileSystem& fs)
@@ -173,7 +187,10 @@ public:
         }
     }
 
+    void set_auto_fault(bool enabled) { auto_fault_enabled_ = enabled; }
+
     void step() {
+        inject_fault();
         loop_.step(20ms, [&](std::uint64_t id) -> const Image& {
             if (source_id_ != id) {
                 source_ = storage_.read_source(id);
@@ -192,6 +209,12 @@ public:
                     disposition == ResultDisposition::committed ? "committed" : "commit_failed",
                     durable_time());
             persist_events(id, first_event);
+            const auto fault = faults_.find(id);
+            if (fault != faults_.end() && disposition == ResultDisposition::committed &&
+                follows_injection(fault->second, attempt)) {
+                fault->second.recovered = attempt;
+                fault->second.committed = Clock::now();
+            }
             if (disposition == ResultDisposition::requeued) {
                 // C reports persistent storage failures. Remove D's immediate requeue
                 // before this event loop can dispatch it again.
@@ -202,6 +225,8 @@ public:
                     try {
                         storage_.finalize(id);
                         ready_.insert(id);
+                        if (fault != faults_.end())
+                            verify_result(id, job.operation, fault->second);
                     } catch (const FsError& error) {
                         fail(id, storage_error(error));
                     } catch (const std::exception& error) {
@@ -222,6 +247,13 @@ public:
                     durable_.finish_attempt(*exit.assignment, exit.pid,
                         tile.history.back().outcome, durable_time());
                 persist_events(exit.assignment->job_id, first_event);
+                const auto fault = faults_.find(exit.assignment->job_id);
+                if (fault != faults_.end() && fault->second.pid == exit.pid &&
+                    fault->second.failed == *exit.assignment) {
+                    const auto& event = recovery_.events().at(first_event);
+                    fault->second.detected = event.time;
+                    fault->second.detection = event.type;
+                }
             }
             if (exit.assignment && exit.assignment->attempt_id >= 3) {
                 const auto& job = loop_.scheduler().jobs().at(exit.assignment->job_id);
@@ -236,12 +268,59 @@ public:
             durable_.reserve_attempt(attempt, durable_time());
         }, [&](Attempt attempt, pid_t pid) {
             durable_.mark_dispatched(attempt, pid, durable_time());
+            const auto fault = faults_.find(attempt.job_id);
+            if (fault != faults_.end() && !fault->second.redispatched &&
+                follows_injection(fault->second, attempt)) {
+                fault->second.redispatched = attempt;
+                fault->second.dispatched = Clock::now();
+                fault->second.replacement_pid = pid;
+            }
         });
     }
 
     std::shared_ptr<const ServerView> snapshot() const {
-        auto view = make_view(loop_.scheduler(),
-                              loop_.workers(), owners_, start_);
+        const auto workers = loop_.workers();
+        auto view = make_view(loop_.scheduler(), workers, owners_, start_);
+        for (auto& [id, job] : view.jobs)
+            job.detail["worker_count"] = workers.size();
+
+        const auto epoch_ms = [&](Clock::time_point time) {
+            return recovery::RecoveryStore::to_epoch_ms(wall_start_ + (time - start_));
+        };
+        auto changes = json::array();
+        for (const auto& change : loop_.pool_size_history())
+            changes.push_back({{"epoch_ms", epoch_ms(change.time)}, {"current", change.current},
+                {"target", change.target}, {"reason", change.reason},
+                {"queued_tiles", change.queued_tiles}});
+        view.pool = {{"current", workers.size()}, {"target", loop_.target_count()},
+            {"dynamic", loop_.dynamic_workers_enabled()}, {"changes", std::move(changes)},
+            {"epoch_ms", epoch_ms(Clock::now())}};
+
+        auto injections = json::array();
+        for (const auto& [id, fault] : faults_) {
+            const auto time = [&](const auto& value) -> json {
+                return value ? json(epoch_ms(*value)) : json(nullptr);
+            };
+            const auto attempt_id = [](const auto& value) -> json {
+                return value ? json(std::to_string(value->attempt_id)) : json(nullptr);
+            };
+            injections.push_back({{"job_id", std::to_string(id)},
+                {"tile_id", std::to_string(fault.failed.tile_id)}, {"pid", fault.pid},
+                {"failed_attempt", std::to_string(fault.failed.attempt_id)},
+                {"injected_epoch_ms", epoch_ms(fault.injected)},
+                {"detected_epoch_ms", time(fault.detected)}, {"detection", fault.detection},
+                {"redispatched_attempt", attempt_id(fault.redispatched)},
+                {"redispatched_epoch_ms", time(fault.dispatched)},
+                {"redispatched_pid", fault.replacement_pid ? json(*fault.replacement_pid) : json(nullptr)},
+                {"recovered_attempt", attempt_id(fault.recovered)},
+                {"recovered_epoch_ms", time(fault.committed)},
+                {"recovery_ms", fault.committed ? json(std::chrono::duration_cast<
+                    std::chrono::milliseconds>(*fault.committed - fault.injected).count()) : json(nullptr)},
+                {"verification", fault.verification},
+                {"job_error", view.jobs.at(id).detail.at("error")}});
+        }
+        view.fault_injection = {{"enabled", auto_fault_enabled_}, {"count", faults_.size()},
+                                {"injections", std::move(injections)}};
         for (const auto id : ready_)
             view.jobs.at(id).detail["result_ready"] = true;
         for (const auto& [id, state] : recovered_) {
@@ -290,6 +369,41 @@ public:
     }
 
 private:
+    static bool follows_injection(const FaultInjection& fault, Attempt attempt) {
+        return fault.detected && fault.detection == "worker_exit_requeued" &&
+            fault.failed.tile_id == attempt.tile_id && fault.failed.attempt_id < attempt.attempt_id;
+    }
+
+    void inject_fault() {
+        if (!auto_fault_enabled_)
+            return;
+        for (const auto& worker : loop_.workers()) {
+            if (!worker.assignment || worker.stopping || worker.assignment->attempt_id != 1)
+                continue;
+            const auto attempt = *worker.assignment;
+            if (faults_.count(attempt.job_id))
+                continue;
+            if (loop_.terminate_worker(worker.pid)) {
+                FaultInjection fault{};
+                fault.failed = attempt;
+                fault.pid = worker.pid;
+                fault.injected = Clock::now();
+                faults_.emplace(attempt.job_id, std::move(fault));
+                break;
+            }
+        }
+    }
+
+    void verify_result(std::uint64_t id, Operation operation, FaultInjection& fault) {
+        try {
+            const auto expected = encode_png(serial_image(storage_.read_source(id), operation));
+            fault.verification = storage_.read_result(id) == expected ? "matched" : "mismatch";
+        } catch (const std::exception& error) {
+            std::cerr << "Cannot verify injected job " << id << ": " << error.what() << '\n';
+            fault.verification = "error";
+        }
+    }
+
     void restore(std::uint64_t id) {
         const auto recovered = storage_.inspect_recovery(id);
         if (!recovered)
@@ -355,6 +469,8 @@ private:
     recovery::WallClock::time_point wall_start_ = recovery::WallClock::now();
     std::map<std::uint64_t, std::string> owners_;
     std::set<std::uint64_t> ready_;
+    bool auto_fault_enabled_ = false;
+    std::map<std::uint64_t, FaultInjection> faults_;
     std::uint64_t last_id_ = 0, source_id_ = 0;
     Image source_{};
 };
@@ -415,6 +531,13 @@ int serve(const std::filesystem::path& worker, const std::string& disk, int port
         [&](std::uint64_t id, std::uint64_t tile, httplib::Response& response) {
             auto result = commands.request([&, id, tile] { return jobs.read(id, tile); });
             response = result ? std::move(*result) : error_response(503, "scheduler_unavailable");
+        },
+        [&](bool enabled) {
+            return commands.request([&, enabled] {
+                jobs.set_auto_fault(enabled);
+                publish();
+                return true;
+            }).value_or(false);
         });
 
     if (!server.bind_to_port("127.0.0.1", port))

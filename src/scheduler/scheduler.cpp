@@ -102,16 +102,18 @@ void Scheduler::enqueue(std::uint64_t job, std::uint64_t tile, Clock::time_point
                      static_cast<std::uint64_t>(rect.width) * rect.height * weight, now});
 }
 
+Priority Scheduler::effective_priority(const Ready& entry, Clock::time_point now) const {
+    if (policy_ == Policy::aging && now - entry.enqueued >= aging_after_)
+        return Priority::high;
+    return jobs_.at(entry.job).priority;
+}
+
 bool Scheduler::before(const Ready& left, const Ready& right, Clock::time_point now) const {
     if (policy_ == Policy::aging) {
-        const auto effective_high = [this, now](const Ready& item) {
-            return jobs_.at(item.job).priority == Priority::high ||
-                   now - item.enqueued >= aging_after_;
-        };
-        const auto left_high = effective_high(left);
-        const auto right_high = effective_high(right);
-        if (left_high != right_high)
-            return left_high;
+        const auto left_priority = effective_priority(left, now);
+        const auto right_priority = effective_priority(right, now);
+        if (left_priority != right_priority)
+            return left_priority == Priority::high;
     }
     if (policy_ == Policy::sjf)
         return std::tie(left.cost, left.sequence) < std::tie(right.cost, right.sequence);
@@ -210,7 +212,7 @@ bool Scheduler::retry(Attempt id, pid_t pid, Clock::time_point now, std::string 
     return true;
 }
 
-std::vector<Attempt> Scheduler::ready_order(Clock::time_point now) const {
+std::vector<const Scheduler::Ready*> Scheduler::ordered_entries(Clock::time_point now) const {
     std::vector<const Ready*> entries;
     entries.reserve(ready_count());
     for (const auto* queue : {&high_, &normal_})
@@ -220,6 +222,22 @@ std::vector<Attempt> Scheduler::ready_order(Clock::time_point now) const {
         std::sort(entries.begin(), entries.end(), [this, now](auto left, auto right) {
             return before(*left, *right, now);
         });
+    return entries;
+}
+
+std::vector<WaitingTile> Scheduler::waiting_tiles(Clock::time_point now) const {
+    const auto entries = ordered_entries(now);
+    std::vector<WaitingTile> tiles;
+    tiles.reserve(entries.size());
+    for (const auto* entry : entries)
+        tiles.push_back({candidate(*entry),
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - entry->enqueued),
+            jobs_.at(entry->job).priority, effective_priority(*entry, now)});
+    return tiles;
+}
+
+std::vector<Attempt> Scheduler::ready_order(Clock::time_point now) const {
+    const auto entries = ordered_entries(now);
     std::vector<Attempt> order;
     order.reserve(entries.size());
     for (const auto* entry : entries)

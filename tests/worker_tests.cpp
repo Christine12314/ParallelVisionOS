@@ -1,9 +1,11 @@
 #include "parallelvision/worker.hpp"
 #include "../src/worker/protocol.hpp"
+#include "../src/worker/dynamic_policy.hpp"
 
 #include <algorithm>
 #include <cerrno>
 #include <csignal>
+#include <cstdlib>
 #include <iostream>
 #include <random>
 #include <set>
@@ -147,34 +149,126 @@ void recovery(const std::filesystem::path& executable, bool admin) {
 }
 
 void dynamic(const std::filesystem::path& executable) {
-    pv::WorkerPool pool(executable, 4, 100ms);
+    pv::WorkerPool pool(executable, 4, 350ms);
     const auto workers = ready(pool, 4);
-    pool.enable_dynamic({5, 2, 20ms, 40ms});
-    const auto now = pv::Clock::now();
+    pool.enable_dynamic({8, 2, 20ms, 40ms, 1000ms});
     const auto source = fixture(7, 7);
     for (std::size_t i = 0; i < workers.size(); ++i) {
         require(pool.dispatch(workers[i].pid,
                               pv::make_tile(source, {0, 0, 7, 7}, {1, i + 1, 1}, pv::Operation::invert)),
                 "dynamic test dispatch failed");
     }
-    pool.sample_load(4, now);
-    pool.sample_load(4, now + 5ms);
+    pool.poll_once(0ms); // send tasks before measuring worker waiting time
+    pool.poll_once(20ms);
+    const auto now = pv::Clock::now();
+    pool.sample_load(10000, now);
+    pool.sample_load(10000, now + 5ms);
     require(pool.target_count() == 4, "single sample unexpectedly grew the pool");
-    pool.sample_load(4, now + 20ms);
-    require(pool.target_count() == 5, "backlog did not grow pool");
-    ready(pool, 5);
-    pool.sample_load(0, now + 60ms);
-    pool.sample_load(0, now + 80ms);
+    pool.sample_load(10000, now + 20ms);
+    pool.sample_load(10000, now + 40ms);
+    require(pool.target_count() == 8, "sustained backlog did not grow in a bounded batch");
+    const auto expanded = ready(pool, 8);
+    const auto idle_start = pv::Clock::now();
+    pool.sample_load(0, idle_start);
+    pool.sample_load(0, idle_start + 20ms);
+    require(pool.target_count() == 8, "short idle gap discarded warm workers");
+    // Keep four children genuinely assigned while the surplus ages out.
+    for (std::size_t i = 0; i < 4; ++i)
+        require(pool.dispatch(expanded[i].pid,
+            pv::make_tile(source, {0, 0, 7, 7}, {2, i + 1, 1}, pv::Operation::invert)),
+            "warm worker did not accept a second burst");
+    pool.sample_load(0, idle_start + 1020ms);
+    pool.sample_load(0, idle_start + 1040ms);
     require(pool.target_count() == 4, "idle workers did not shrink pool");
+    std::size_t exits = 0, results = 0;
     const auto deadline = pv::Clock::now() + 3s;
     while (pv::Clock::now() < deadline) {
-        for (const auto& exit : pool.poll_once(20ms).exits) {
+        auto events = pool.poll_once(20ms);
+        results += events.results.size();
+        for (const auto& exit : events.exits) {
             require(exit.reason == pv::ExitReason::scaled_down && !exit.assignment,
                     "scale-down killed active work");
-            return;
+            require(waitpid(exit.pid, nullptr, WNOHANG) == -1 && errno == ECHILD,
+                    "scaled-down child became a zombie");
+            ++exits;
         }
+        if (exits == 4 && results == 4) return;
     }
-    throw std::runtime_error("scale-down worker was not reaped");
+    throw std::runtime_error("scale-down did not reap all surplus workers or lost active work");
+}
+
+void dynamic_admission() {
+    using pv::detail::growth_target;
+    require(growth_target(4, 8, 221, 0.5, 30, 100) == 4,
+            "short real-work queue would pay unnecessary startup cost");
+    require(growth_target(4, 8, 20, 100, 30, 100) == 8,
+            "slow sustained work was not admitted");
+    require(growth_target(4, 8, 1, 1000, 30, 100) == 4,
+            "tail of a job caused expansion");
+    require(growth_target(4, 8, 20, 100, 300, 100) == 4,
+            "growth ignored measured startup cost");
+    require(growth_target(4, 6, 20, 100, 30, 100) == 6,
+            "growth exceeded configured capacity");
+    require(growth_target(8, 8, 1000, 100, 30, 100) == 8,
+            "growth exceeded hard capacity");
+    require(growth_target(4, 8, 1000, 0, 30, 100) == 4,
+            "unknown service time caused speculative expansion");
+}
+
+void dynamic_launch_failure(const std::filesystem::path& executable) {
+    char directory[] = "/tmp/pv-scale-failure-XXXXXX";
+    require(mkdtemp(directory) != nullptr, "cannot create launch-failure fixture");
+    const auto link = std::filesystem::path(directory) / "worker";
+    try {
+        std::filesystem::create_symlink(std::filesystem::absolute(executable), link);
+        pv::WorkerPool pool(link, 4, 350ms);
+        const auto workers = ready(pool, 4);
+        pool.enable_dynamic({8, 2, 20ms, 40ms});
+        const auto source = fixture(7, 7);
+        for (std::size_t i = 0; i < workers.size(); ++i)
+            require(pool.dispatch(workers[i].pid,
+                pv::make_tile(source, {0, 0, 7, 7}, {3, i + 1, 1}, pv::Operation::invert)),
+                "launch-failure dispatch failed");
+        // Existing processes survive; only an optional expansion now gets ENOENT.
+        std::filesystem::remove(link);
+        pool.poll_once(0ms);
+        pool.poll_once(20ms);
+        const auto now = pv::Clock::now();
+        pool.sample_load(10000, now + 100ms);
+        pool.sample_load(10000, now + 120ms);
+        require(pool.target_count() == 4 && pool.snapshot().size() == 4,
+                "failed expansion leaked target capacity");
+        std::size_t completed = 0;
+        const auto deadline = pv::Clock::now() + 3s;
+        while (completed < 4 && pv::Clock::now() < deadline) {
+            auto events = pool.poll_once(20ms);
+            require(events.exits.empty(), "optional expansion damaged existing children");
+            completed += events.results.size();
+        }
+        require(completed == 4, "failed expansion lost existing work");
+    } catch (...) {
+        std::filesystem::remove(link);
+        std::filesystem::remove(directory);
+        throw;
+    }
+    std::filesystem::remove(directory);
+}
+
+void dynamic_parent_bottleneck(const std::filesystem::path& executable) {
+    pv::WorkerPool pool(executable);
+    const auto workers = ready(pool, 4);
+    pool.enable_dynamic({8, 2, 20ms, 40ms});
+    const auto source = fixture(7, 7);
+    for (std::size_t i = 0; i < workers.size(); ++i)
+        require(pool.dispatch(workers[i].pid,
+            pv::make_tile(source, {0, 0, 7, 7}, {4, i + 1, 1}, pv::Operation::invert)),
+            "parent-stall test dispatch failed");
+    pool.poll_once(0ms); // send; this call does not wait for assigned work
+    std::this_thread::sleep_for(100ms); // model synchronous parent-side storage
+    const auto now = pv::Clock::now();
+    pool.sample_load(10000, now);
+    pool.sample_load(10000, now + 20ms);
+    require(pool.target_count() == 4, "parent-side stall was mistaken for worker demand");
 }
 
 void fragmented_frame() {
@@ -207,6 +301,7 @@ int main(int argc, char** argv) {
     try {
         if (argc != 2) throw std::runtime_error("worker path is required");
         fragmented_frame();
+        dynamic_admission();
         {
             pv::WorkerPool pool(argv[1]);
             for (auto op : {pv::Operation::gray, pv::Operation::invert, pv::Operation::blur})
@@ -217,6 +312,8 @@ int main(int argc, char** argv) {
         recovery(argv[1], true);
         recovery(argv[1], false);
         dynamic(argv[1]);
+        dynamic_launch_failure(argv[1]);
+        dynamic_parent_bottleneck(argv[1]);
         std::cout << "worker integration checks passed\n";
         return 0;
     } catch (const std::exception& error) {

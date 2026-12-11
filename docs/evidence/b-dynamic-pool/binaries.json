@@ -1,0 +1,32 @@
+[
+  {
+    "build": "build-dynamic-before",
+    "binary": "src\\worker\\pv_worker_demo",
+    "sha256": "98fe4debf6928a944bf85e3ab858f75ab1c18064e3257f497e7e749ac6fff890"
+  },
+  {
+    "build": "build-dynamic-before",
+    "binary": "src\\worker\\pv_worker_process",
+    "sha256": "f4d25060032b384c281342a0326c8f025289dd103edbbe23319b5e7c15bfd5ed"
+  },
+  {
+    "build": "build-dynamic-before",
+    "binary": "src\\server\\pv_server",
+    "sha256": "74e6f8ef5b28dcf05d3bdbce9479fc0d70051fcc750e9d778e574d4abea5c96d"
+  },
+  {
+    "build": "build-review-dec10",
+    "binary": "src\\worker\\pv_worker_demo",
+    "sha256": "2dc11a0fa7e925c1d2aae58b9458819155bb71572fa4110107aff191d058f93c"
+  },
+  {
+    "build": "build-review-dec10",
+    "binary": "src\\worker\\pv_worker_process",
+    "sha256": "f4d25060032b384c281342a0326c8f025289dd103edbbe23319b5e7c15bfd5ed"
+  },
+  {
+    "build": "build-review-dec10",
+    "binary": "src\\server\\pv_server",
+    "sha256": "53d637adf4433345bd027edc2db4289673e14a45c49a1f970d68a8f7add8bfd3"
+  }
+]

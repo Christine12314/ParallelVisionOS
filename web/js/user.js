@@ -6,8 +6,14 @@
     let detailInProgress = false;
     let historyRefreshInProgress = false;
     let lastHistoryRefresh = 0;
+    let timelineRecords = [];
+    let timelineWorkerCount = 0;
+    let timelineSignature = "";
+    let activeWorkerByTile = new Map();
+    let canvasTiles = [];
     let previewKey = null;
     const previews = new Map();
+    const timelineWindowMs = 8_000;
 
     function escapeHTML(value) {
         return String(value ?? "").replace(/[&<>"']/g, ch => ({
@@ -64,6 +70,7 @@
     async function loadDetail(jobId) {
         if (selectedJobId !== jobId) {
             selectedJobId = jobId;
+            clearTimeline();
             $("download-btn").disabled = true;
         }
         const token = PVApi.session.token;
@@ -111,8 +118,14 @@
             }));
             if (selectedJobId !== jobId || PVApi.session.token !== token) return;
             drawTiles(tiles.map(tile => ({...tile, bitmap: previews.get(tile.tile_id)})));
+            if (timelineWorkerCount !== job.worker_count) {
+                timelineWorkerCount = job.worker_count ?? 0;
+                renderTimelineRecords();
+            } else {
+                updateTimeline();
+            }
             if (Date.now() - lastHistoryRefresh >= 2000)
-                refreshHistory(jobId, job.tiles || []);
+                refreshHistory(jobId);
 
             $("download-btn").disabled = job.result_ready !== true;
             message("download-message", job.error ? `作业未完成：${job.error}` : "");
@@ -124,7 +137,7 @@
         }
     }
 
-    async function refreshHistory(jobId, tiles) {
+    async function refreshHistory(jobId) {
         if (historyRefreshInProgress ||
             Date.now() - lastHistoryRefresh < 2000) return;
 
@@ -132,24 +145,24 @@
         const token = PVApi.session.token;
         lastHistoryRefresh = Date.now();
         try {
-            const histories = await Promise.all(
-                tiles.map(async tile => {
-                    try {
-                        const result = await PVApi.request(
-                            `/api/jobs/${encodeURIComponent(jobId)}/tiles/${encodeURIComponent(tile.tile_id)}/history`
-                        );
-
-                        return {
-                            tileId: tile.tile_id,
-                            attempts: result.attempts || []
-                        };
-                    } catch {
-                        return { tileId: tile.tile_id, attempts: [] };
-                    }
-                })
+            const data = await PVApi.request(
+                `/api/jobs/${encodeURIComponent(jobId)}/tiles/history`
             );
+            const histories = data.history.map((attempts, index) => ({
+                tileId: String(index + 1),
+                attempts
+            }));
 
             if (jobId !== selectedJobId || token !== PVApi.session.token) return;
+            timelineRecords = histories.flatMap(item =>
+                item.attempts.map(attempt => ({
+                    ...attempt,
+                    tile_id: item.tileId
+                }))
+            );
+            renderTimelineRecords();
+            if (canvasTiles.length)
+                drawTiles(canvasTiles);
             $("user-history").innerHTML = histories.map(item => `
                 <div class="history-item">
                     <strong>图块 ${escapeHTML(item.tileId)}</strong>
@@ -162,12 +175,248 @@
                     `).join("") || "<div>暂无执行记录</div>"}
                 </div>
             `).join("");
+        } catch {
+            // Keep the last timeline until the next successful poll.
         } finally {
             historyRefreshInProgress = false;
         }
     }
 
+    function clearTimeline() {
+        timelineRecords = [];
+        timelineSignature = "";
+        activeWorkerByTile.clear();
+        timelineWorkerCount = 0;
+        $("worker-timeline-rows").replaceChildren();
+        for (const tick of $("timeline-ruler").children)
+            tick.textContent = "";
+        $("timeline-message").textContent = "";
+        if (canvasTiles.length)
+            drawTiles(canvasTiles);
+    }
+
+    function timelineStatus(attempt, ended) {
+        if (attempt.outcome === "committing") return "committing";
+        if (attempt.outcome === "committed" ||
+            attempt.outcome === "committed_recovered") return "committed";
+        if (!ended && attempt.outcome === "running") return "running";
+        return "failed";
+    }
+
+    function renderTimelineRecords() {
+        const now = Date.now();
+        const windowStart = now - timelineWindowMs;
+        const records = timelineRecords
+            .map(attempt => {
+                const start = Number(attempt.dispatched_epoch_ms);
+                const end = attempt.ended_epoch_ms === null ||
+                    attempt.ended_epoch_ms === undefined
+                    ? null : Number(attempt.ended_epoch_ms);
+                if (!Number.isFinite(start) || start <= 0 ||
+                    (end !== null && (!Number.isFinite(end) || end < start)) ||
+                    (end === null && !["running", "committing"].includes(attempt.outcome)) ||
+                    start > now || (end !== null && end < windowStart)) {
+                    return null;
+                }
+                return {
+                    attempt,
+                    start,
+                    end,
+                    visibleStart: Math.max(start, windowStart),
+                    status: timelineStatus(attempt, end !== null),
+                    lane: -1
+                };
+            })
+            .filter(Boolean)
+            .sort((left, right) =>
+                left.start - right.start ||
+                Number(left.attempt.tile_id) - Number(right.attempt.tile_id) ||
+                Number(left.attempt.attempt_id) - Number(right.attempt.attempt_id)
+            );
+
+        const laneEnds = Array(timelineWorkerCount).fill(Number.NEGATIVE_INFINITY);
+        const lanePids = Array.from({length: timelineWorkerCount}, () => []);
+        const pidLanes = new Map();
+        for (const record of records) {
+            const pid = String(record.attempt.pid);
+            const preferred = pidLanes.get(pid);
+            let lane = preferred !== undefined &&
+                laneEnds[preferred] <= record.visibleStart
+                ? preferred : -1;
+            if (lane < 0 && preferred === undefined) {
+                lane = lanePids.findIndex(
+                    (pids, index) =>
+                        pids.length === 0 && laneEnds[index] <= record.visibleStart
+                );
+            }
+            if (lane < 0)
+                lane = laneEnds.findIndex(end => end <= record.visibleStart);
+            if (lane < 0) {
+                lane = laneEnds.length;
+                lanePids.push([]);
+            }
+            record.lane = lane;
+            laneEnds[lane] = record.end === null
+                ? Number.POSITIVE_INFINITY : record.end;
+            pidLanes.set(pid, lane);
+            if (!lanePids[lane].includes(pid))
+                lanePids[lane].push(pid);
+        }
+
+        activeWorkerByTile = new Map();
+        for (const record of records) {
+            if (record.end === null &&
+                ["running", "committing"].includes(record.attempt.outcome)) {
+                activeWorkerByTile.set(String(record.attempt.tile_id), {
+                    lane: record.lane,
+                    pid: record.attempt.pid
+                });
+            }
+        }
+
+        const signature = records.map(record => [
+            record.attempt.tile_id,
+            record.attempt.attempt_id,
+            record.attempt.pid,
+            record.start,
+            record.end,
+            record.status,
+            record.lane
+        ].join(":")).join("|");
+        const rows = $("worker-timeline-rows");
+        while (rows.children.length < laneEnds.length) {
+            const row = $("timeline-row-template").content.firstElementChild.cloneNode(true);
+            const lane = rows.children.length;
+            row.dataset.lane = String(lane);
+            row.querySelector(".timeline-worker-label").textContent = `Worker ${lane + 1}`;
+            rows.append(row);
+        }
+
+        if (signature !== timelineSignature) {
+            const lanes = Array.from({length: laneEnds.length}, () => []);
+            for (const record of records)
+                lanes[record.lane].push(record);
+
+            const existingBars = new Map(
+                Array.from(
+                    $("worker-timeline-rows").querySelectorAll(".timeline-bar")
+                ).map(bar => [bar.dataset.key, bar])
+            );
+            const retainedKeys = new Set();
+            for (let lane = 0; lane < lanes.length; lane++) {
+                const track = $("worker-timeline-rows").children[lane]
+                    .querySelector(".timeline-track");
+                let position = track.firstElementChild;
+                for (const record of lanes[lane]) {
+                    const key = [
+                        record.attempt.job_id,
+                        record.attempt.tile_id,
+                        record.attempt.attempt_id
+                    ].join(":");
+                    retainedKeys.add(key);
+                    let bar = existingBars.get(key);
+                    if (!bar)
+                        bar = document.createElement("span");
+                    bar.className = `timeline-bar timeline-bar-${record.status}`;
+                    bar.dataset.key = key;
+                    bar.dataset.start = String(record.start);
+                    bar.dataset.end = record.end === null ? "" : String(record.end);
+                    bar.dataset.running = String(record.end === null);
+                    bar.dataset.jobId = record.attempt.job_id;
+                    bar.dataset.tileId = record.attempt.tile_id;
+                    bar.dataset.attemptId = record.attempt.attempt_id;
+                    bar.dataset.pid = record.attempt.pid;
+                    bar.dataset.outcome = record.attempt.outcome;
+                    if (bar !== position)
+                        track.insertBefore(bar, position);
+                    position = bar.nextElementSibling;
+                }
+            }
+            for (const [key, bar] of existingBars) {
+                if (!retainedKeys.has(key))
+                    bar.remove();
+            }
+            timelineSignature = signature;
+        }
+        while (rows.children.length > laneEnds.length)
+            rows.lastElementChild.remove();
+        $("timeline-message").textContent = records.length
+            ? "显示最近 8 秒的实际任务区间；图块执行历史保留完整记录。"
+            : "最近 8 秒内暂无 Worker 执行记录。";
+        updateTimeline();
+    }
+
+    function updateTimeline() {
+        if (!selectedJobId || !$("worker-timeline-rows")) return;
+
+        const now = Date.now();
+        const windowStart = now - timelineWindowMs;
+        const duration = timelineWindowMs;
+        const bars = Array.from(
+            $("worker-timeline-rows").querySelectorAll(".timeline-bar")
+        );
+        bars.forEach(bar => {
+            const start = Number(bar.dataset.start);
+            const actualEnd = bar.dataset.running === "true"
+                ? now : Number(bar.dataset.end);
+            bar.hidden = actualEnd < windowStart || start > now;
+            const visibleStart = Math.max(start, windowStart);
+            const visibleEnd = Math.min(actualEnd, now);
+            const left = (visibleStart - windowStart) / duration * 100;
+            const width = Math.max(
+                0, (visibleEnd - visibleStart) / duration * 100
+            );
+            bar.style.left = `${left}%`;
+            bar.style.width = `${width}%`;
+            const tileLabel = `Tile ${bar.dataset.tileId}`;
+            const label = bar.offsetWidth >= 54
+                ? tileLabel
+                : bar.offsetWidth >= 26
+                    ? `T${bar.dataset.tileId}`
+                    : "";
+            if (bar.textContent !== label)
+                bar.textContent = label;
+
+            const startedAt = new Date(start);
+            const elapsedMs = Math.max(0, actualEnd - start);
+            const durationText = `${(elapsedMs / 1000).toFixed(1)} 秒`;
+            const running = bar.dataset.running === "true";
+            const endText = running
+                ? `正在运行（已运行 ${durationText}）`
+                : new Date(actualEnd).toLocaleString();
+            const row = bar.closest(".timeline-worker-row");
+            const worker = `Worker ${Number(row.dataset.lane) + 1}`;
+            const title =
+                `Job ${bar.dataset.jobId} · Tile ${bar.dataset.tileId}` +
+                ` · Attempt ${bar.dataset.attemptId}` +
+                ` · ${worker} / PID ${bar.dataset.pid}` +
+                ` · 状态 ${bar.dataset.outcome}` +
+                ` · 开始 ${startedAt.toLocaleString()}` +
+                ` · 结束 ${endText}` +
+                ` · 持续 ${durationText}`;
+            if (bar.title !== title)
+                bar.title = title;
+            if (bar.getAttribute("aria-label") !== title)
+                bar.setAttribute("aria-label", title);
+        });
+
+        const ticks = Array.from($("timeline-ruler").children);
+        ticks.forEach((tick, index) => {
+            const fraction = index / (ticks.length - 1);
+            tick.style.left = `${fraction * 100}%`;
+            tick.textContent = new Date(
+                windowStart + duration * fraction
+            ).toLocaleTimeString([], {
+                hour: "2-digit",
+                minute: "2-digit",
+                second: "2-digit",
+                hour12: false
+            });
+        });
+    }
+
     function drawTiles(tiles) {
+        canvasTiles = tiles;
         const canvas = $("tile-canvas");
         const ctx = canvas.getContext("2d");
 
@@ -214,6 +463,37 @@
                 } catch (error) {
                     pixelError = `图块 ${tile.tile_id} 像素数据无效：${error.message}`;
                 }
+            }
+
+            const worker = activeWorkerByTile.get(String(tile.tile_id));
+            if (worker && ["running", "committing"].includes(tile.state)) {
+                const label = `W${worker.lane + 1}`;
+                const fontSize = Math.max(9, Math.min(16, height * 0.3));
+                ctx.save();
+                ctx.beginPath();
+                ctx.rect(x, y, width, height);
+                ctx.clip();
+                ctx.font = `bold ${fontSize}px sans-serif`;
+                ctx.textAlign = "center";
+                ctx.textBaseline = "middle";
+                const textWidth = ctx.measureText(label).width;
+                const labelWidth = Math.min(width, textWidth + 8);
+                const labelHeight = Math.min(height, fontSize + 6);
+                ctx.fillStyle = "rgba(20, 32, 48, 0.72)";
+                ctx.fillRect(
+                    x + (width - labelWidth) / 2,
+                    y + (height - labelHeight) / 2,
+                    labelWidth,
+                    labelHeight
+                );
+                ctx.fillStyle = "#ffffff";
+                ctx.fillText(
+                    label,
+                    x + width / 2,
+                    y + height / 2,
+                    Math.max(1, width - 2)
+                );
+                ctx.restore();
             }
 
             ctx.strokeStyle = "#ffffff";
@@ -297,14 +577,46 @@
 
         $("user-refresh").addEventListener("click", refresh);
 
+        $("history-toggle").addEventListener("click", () => {
+            const history = $("user-history");
+            history.hidden = !history.hidden;
+            const expanded = !history.hidden;
+            $("history-toggle").setAttribute("aria-expanded", String(expanded));
+            $("history-toggle").textContent = expanded
+                ? "收起图块执行历史"
+                : "展开图块执行历史";
+        });
+
+        $("jobs-toggle").addEventListener("click", () => {
+            const content = $("jobs-content");
+            content.hidden = !content.hidden;
+            const expanded = !content.hidden;
+            $("jobs-toggle").setAttribute("aria-expanded", String(expanded));
+            $("jobs-toggle").textContent = expanded
+                ? "收起作业列表"
+                : "展开作业列表";
+        });
+
         $("upload-form").addEventListener("submit", async event => {
             event.preventDefault();
             message("upload-message", "正在提交……");
 
             try {
-                await PVApi.uploadJob(new FormData(event.target));
-                message("upload-message", "提交成功");
+                const submittedJob = await PVApi.uploadJob(new FormData(event.target));
+                if (!submittedJob?.job_id)
+                    throw new Error("服务器未返回作业 ID");
+                const jobId = String(submittedJob.job_id);
+
+                selectedJobId = jobId;
+                clearTimeline();
+                lastHistoryRefresh = 0;
+                $("download-btn").disabled = true;
                 await refresh();
+                $("job-detail-panel").scrollIntoView({
+                    behavior: "smooth",
+                    block: "start"
+                });
+                message("upload-message", "提交成功");
             } catch (error) {
                 message(
                     "upload-message",
@@ -335,12 +647,20 @@
     function reset() {
         selectedJobId = null;
         lastHistoryRefresh = 0;
+        clearTimeline();
+        canvasTiles = [];
         previewKey = null;
         for (const bitmap of previews.values()) bitmap.close();
         previews.clear();
         $("upload-form").reset();
         $("user-jobs").replaceChildren();
+        $("jobs-content").hidden = true;
+        $("jobs-toggle").setAttribute("aria-expanded", "false");
+        $("jobs-toggle").textContent = "展开作业列表";
         $("user-history").replaceChildren();
+        $("user-history").hidden = true;
+        $("history-toggle").setAttribute("aria-expanded", "false");
+        $("history-toggle").textContent = "展开图块执行历史";
         message("upload-message", "");
         message("download-message", "");
         message("job-summary", "请选择一个作业。");

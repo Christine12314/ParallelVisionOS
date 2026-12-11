@@ -18,6 +18,9 @@ struct ServerView {
     std::map<std::uint64_t, JobView> jobs;
     nlohmann::json queue;
     nlohmann::json workers;
+    nlohmann::json scheduling;
+    nlohmann::json pool;
+    nlohmann::json fault_injection;
     nlohmann::json events = nlohmann::json::array();
 };
 
@@ -36,6 +39,7 @@ using SubmitJob = std::function<void(const Identity&, Upload&&, httplib::Respons
 using ReadJob = std::function<void(std::uint64_t, std::uint64_t, httplib::Response&)>;
 
 void register_jobs(httplib::Server& server, Sessions& sessions, Snapshot snapshot,
-                   std::function<Termination(pid_t)> terminate, SubmitJob submit = {}, ReadJob read = {});
+                   std::function<Termination(pid_t)> terminate, SubmitJob submit = {}, ReadJob read = {},
+                   std::function<bool(bool)> set_auto_fault = {});
 
 } // namespace pv

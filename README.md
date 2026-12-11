@@ -17,7 +17,7 @@ B 部分提供 Linux/C++17 多进程图像处理、串行参考、可重复的 W
 
 ```bash
 sudo apt update
-sudo apt install build-essential cmake libopencv-dev python3
+sudo apt install build-essential cmake libopencv-dev python3 pkg-config libcpp-httplib-dev nlohmann-json3-dev
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure
@@ -38,6 +38,7 @@ cmp build/serial.png build/recovered.png
 
 - [A/C/D 接口及联调步骤](docs/b-integration.md)
 - [课程要求对应、计划调整与实验方法](docs/b-scope.md)
+- [动态进程池优化、性能数据与 A/C/D 对接](docs/b-dynamic-pool.md)
 - [第二周实测结果与复现命令](docs/b-week2-results.md)
 
 依赖 OpenCV 4 的 core、imgproc、imgcodecs，以及 Ubuntu 24.04 提供的 Linux/glibc 进程与 IPC 接口。

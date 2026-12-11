@@ -73,6 +73,14 @@ struct WorkerExit {
     int wait_status; // raw waitpid status
 };
 
+struct PoolSizeChange {
+    Clock::time_point time;
+    std::size_t current;
+    std::size_t target;
+    const char* reason;
+    std::size_t queued_tiles;
+};
+
 struct PoolEvents {
     std::vector<TileResult> results;
     std::vector<WorkerExit> exits;
@@ -80,9 +88,11 @@ struct PoolEvents {
 
 struct DynamicPolicy {
     std::size_t maximum = 0; // zero selects the CPU-based cap (4 to 8)
-    std::size_t samples = 3;
-    std::chrono::milliseconds period{250};
-    std::chrono::milliseconds cooldown{1000};
+    std::size_t samples = 2;
+    std::chrono::milliseconds period{20};
+    std::chrono::milliseconds cooldown{200}; // minimum time between capacity changes
+    std::chrono::milliseconds idle_timeout{1000}; // keep warm workers across short gaps
+    std::chrono::milliseconds minimum_backlog{100}; // estimated queue drain time to justify launch
 };
 
 // All operations are owned by a single parent event loop.
@@ -100,6 +110,8 @@ public:
     bool terminate_worker(pid_t pid); // registered busy workers only
     pid_t spawn_worker(); // explicit replacement by the recovery controller
     std::size_t target_count() const noexcept;
+    const std::vector<PoolSizeChange>& size_history() const noexcept;
+    bool dynamic_enabled() const noexcept;
     void enable_dynamic(DynamicPolicy policy = {});
     void sample_load(std::size_t queued_tiles, Clock::time_point now = Clock::now());
 
