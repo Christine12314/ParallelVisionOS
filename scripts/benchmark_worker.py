@@ -151,6 +151,17 @@ def smoke(demo):
         raise RuntimeError("missing job completion events")
     if len(list(failure_intervals(events, 3))) != 3:
         raise RuntimeError("missing measured recovery intervals")
+    stats, events = run(
+        demo, "--sample-large", "blur",
+        ("--dynamic", "--scale-max", "8", "--faults", "6", "--seed", "42",
+         "--delay-ms", "20", "--fault-interval-ms", "70"),
+    )
+    if not 4 <= int(stats["peak_target"]) <= 8:
+        raise RuntimeError("dynamic pool exceeded its capacity bounds")
+    if len(list(failure_intervals(events, 6))) != 6:
+        raise RuntimeError("dynamic pool lost a fault lifecycle")
+    if len([event for event in events if event["event"] == "result"]) != int(stats["tiles"]):
+        raise RuntimeError("dynamic recovery has missing or duplicate results")
 
 
 def main():
